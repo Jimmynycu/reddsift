@@ -37,11 +37,33 @@ form. Commercial use, public distribution, or a notification product requires
 separate written permission/contracting from Reddit.
 
 For a live proof before external Data API approval, see `devvit/`: it contains a
-Reddit-hosted playtest app that polls `r/cats` and `r/dogs`, deduplicates IDs in
-Redis, and performs native crossposts inside a small destination test community.
+Reddit-hosted playtest app that can poll up to 25 normalized source communities,
+deduplicates IDs in Redis, applies the shared deterministic survival rules, and
+performs native crossposts inside its installed destination community.
 An authorized private live test on 2026-07-14 created exactly one native
 crosspost in `r/Testing_POC`; the app was then uninstalled and left unpublished.
 See `devvit/docs/LIVE_TEST_2026-07-14.md` for the evidence and scope.
+
+## Lightweight web control panel
+
+`web-preview/` now separates the React frontend from a versioned same-origin
+control API. The frontend has no Reddit/Devvit credentials and depends only on
+typed API DTOs. A safe in-memory backend supports a complete local demonstration;
+a server-only adapter maps the same interface to the Reddit-hosted Devvit
+runtime. The rules preview and hosted relay consume the same canonical evaluator
+and shared golden fixtures.
+
+Run the complete control-plane verification with:
+
+```powershell
+.\scripts\test-control-plane.ps1
+```
+
+The live Windows/web-to-Devvit connection is code-ready but not activated.
+Reddit currently gates External Endpoints behind limited access, and activation
+requires a separately authorized Devvit upload/install plus a managed token kept
+only in the local backend's server secret environment. See
+`docs/CONTROL_PLANE_API.md` and `contracts/openapi.v1.yaml`.
 
 ## Windows app setup
 
@@ -51,17 +73,21 @@ See `devvit/docs/LIVE_TEST_2026-07-14.md` for the evidence and scope.
 3. Create/sign in to a Reddit account manually, create a private or restricted
    destination community, and enable Reposts in its community settings.
 4. Request Data API access using the link in the app. Explain that the Windows
-   tray/control-center requirement is not supported by Devvit alone.
+   desktop OAuth path is an experimental owner-run fallback. The secure
+   Windows-to-Devvit control connection is a separate next backend phase.
 5. Only after approval, create the OAuth application type Reddit instructs you
    to use. Configure this exact callback:
    `http://127.0.0.1:53682/callback`.
-6. In Setup, enter the approved client ID, optional client secret if Reddit
-   issued one, contact username, destination, and sources. Save.
-7. Check the three live-access acknowledgements, click **Authorize**, then
-   **Test connection**.
-8. Keep Dry run enabled for the first poll. When the baseline is complete,
-   disable Dry run, confirm the warning, and use **Test one crosspost** before
-   enabling continuous mode.
+6. Follow **Connection** to enter the approved OAuth details and destination;
+   use **Sources** to add communities; use **Rules** to choose the toggle-based
+   survival filters and click **Submit rules**.
+7. The future AI-judge description on Rules is saved locally for planning only.
+   It makes no OpenAI request and does not affect forwarding.
+8. In **Connection**, check the truthful live-access acknowledgements, click
+   **Authorize with Reddit**, then **Test connection**.
+9. Keep Dry run enabled for the first **Check now**. When the baseline is
+   complete, disable Dry run, confirm the warning, and use **Send one test
+   post** before enabling continuous mode.
 
 The Windows client's native-crosspost request uses Reddit's legacy
 `/api/submit` crosspost fields. Those fields are not present in Reddit's current

@@ -21,7 +21,7 @@ public sealed class ConfigService
     {
         if (!File.Exists(_path))
         {
-            return new AppConfig();
+            return new AppConfig().Normalize();
         }
 
         try

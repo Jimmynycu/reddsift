@@ -24,6 +24,13 @@ public sealed class AppConfig
     public bool SkipStickied { get; set; } = true;
     public List<string> IncludeKeywords { get; set; } = [];
     public List<string> ExcludeKeywords { get; set; } = [];
+    public int RuleSettingsVersion { get; set; }
+    public bool IncludeKeywordsEnabled { get; set; }
+    public bool ExcludeKeywordsEnabled { get; set; }
+    public bool SkipSpoilers { get; set; }
+    public bool MaximumPostAgeEnabled { get; set; }
+    public int MaximumPostAgeHours { get; set; } = 24;
+    public string LlmJudgeDescription { get; set; } = string.Empty;
     public bool ApiApprovalConfirmed { get; set; }
     public bool PrivateDestinationConfirmed { get; set; }
     public bool ModeratorConfirmed { get; set; }
@@ -43,6 +50,7 @@ public sealed class AppConfig
             .ToList();
         IncludeKeywords = NormalizeKeywords(IncludeKeywords ?? []);
         ExcludeKeywords = NormalizeKeywords(ExcludeKeywords ?? []);
+        PostSurvivalRules.FromConfig(this).Normalize().ApplyTo(this);
         PollIntervalSeconds = Math.Clamp(PollIntervalSeconds, 30, 3600);
         ScanLimitPerSource = Math.Clamp(ScanLimitPerSource, 1, 100);
         MaxForwardsPerHour = Math.Clamp(MaxForwardsPerHour, 1, 30);
@@ -101,14 +109,266 @@ public sealed class AppConfig
         {
             errors.Add("The daily forwarding cap cannot be lower than the hourly cap.");
         }
+        errors.AddRange(PostSurvivalRules.FromConfig(this).Normalize().Validate());
         return errors;
     }
+
+    public AppConfig Copy() => new()
+    {
+        ClientId = ClientId,
+        ContactUsername = ContactUsername,
+        DestinationSubreddit = DestinationSubreddit,
+        Sources = [.. Sources],
+        PollIntervalSeconds = PollIntervalSeconds,
+        ScanLimitPerSource = ScanLimitPerSource,
+        MaxForwardsPerHour = MaxForwardsPerHour,
+        MaxForwardsPerDay = MaxForwardsPerDay,
+        DemoMode = DemoMode,
+        DryRun = DryRun,
+        AllowNsfw = AllowNsfw,
+        SkipStickied = SkipStickied,
+        IncludeKeywords = [.. IncludeKeywords],
+        ExcludeKeywords = [.. ExcludeKeywords],
+        RuleSettingsVersion = RuleSettingsVersion,
+        IncludeKeywordsEnabled = IncludeKeywordsEnabled,
+        ExcludeKeywordsEnabled = ExcludeKeywordsEnabled,
+        SkipSpoilers = SkipSpoilers,
+        MaximumPostAgeEnabled = MaximumPostAgeEnabled,
+        MaximumPostAgeHours = MaximumPostAgeHours,
+        LlmJudgeDescription = LlmJudgeDescription,
+        ApiApprovalConfirmed = ApiApprovalConfirmed,
+        PrivateDestinationConfirmed = PrivateDestinationConfirmed,
+        ModeratorConfirmed = ModeratorConfirmed
+    };
 
     private static List<string> NormalizeKeywords(IEnumerable<string> keywords) =>
         keywords.Select(value => value.Trim().ToLowerInvariant())
             .Where(value => value.Length > 0)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
+}
+
+public sealed class PostSurvivalRules
+{
+    public const int CurrentVersion = 1;
+    public const int MaximumDescriptionLength = 2_000;
+
+    public bool AllowNsfw { get; set; }
+    public bool SkipStickied { get; set; } = true;
+    public bool SkipSpoilers { get; set; }
+    public bool IncludeKeywordsEnabled { get; set; }
+    public bool ExcludeKeywordsEnabled { get; set; }
+    public bool MaximumPostAgeEnabled { get; set; }
+    public int MaximumPostAgeHours { get; set; } = 24;
+    public List<string> IncludeKeywords { get; set; } = [];
+    public List<string> ExcludeKeywords { get; set; } = [];
+    public string LlmJudgeDescription { get; set; } = string.Empty;
+
+    public static PostSurvivalRules FromConfig(AppConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var legacy = config.RuleSettingsVersion < CurrentVersion;
+        return new PostSurvivalRules
+        {
+            AllowNsfw = config.AllowNsfw,
+            SkipStickied = config.SkipStickied,
+            SkipSpoilers = config.SkipSpoilers,
+            IncludeKeywordsEnabled = legacy
+                ? config.IncludeKeywordsEnabled || config.IncludeKeywords.Count > 0
+                : config.IncludeKeywordsEnabled,
+            ExcludeKeywordsEnabled = legacy
+                ? config.ExcludeKeywordsEnabled || config.ExcludeKeywords.Count > 0
+                : config.ExcludeKeywordsEnabled,
+            MaximumPostAgeEnabled = config.MaximumPostAgeEnabled,
+            MaximumPostAgeHours = config.MaximumPostAgeHours,
+            IncludeKeywords = [.. config.IncludeKeywords],
+            ExcludeKeywords = [.. config.ExcludeKeywords],
+            LlmJudgeDescription = config.LlmJudgeDescription
+        };
+    }
+
+    public PostSurvivalRules Normalize()
+    {
+        IncludeKeywords = NormalizeValues(IncludeKeywords);
+        ExcludeKeywords = NormalizeValues(ExcludeKeywords);
+        LlmJudgeDescription = (LlmJudgeDescription ?? string.Empty)
+            .Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace('\r', '\n')
+            .Trim();
+        return this;
+    }
+
+    public IReadOnlyList<string> Validate()
+    {
+        var errors = new List<string>();
+        if (IncludeKeywordsEnabled && IncludeKeywords.Count == 0)
+        {
+            errors.Add("Add at least one title word to keep, or turn that rule off.");
+        }
+        if (ExcludeKeywordsEnabled && ExcludeKeywords.Count == 0)
+        {
+            errors.Add("Add at least one title word to block, or turn that rule off.");
+        }
+        var overlap = IncludeKeywords.Intersect(
+            ExcludeKeywords,
+            StringComparer.OrdinalIgnoreCase).ToList();
+        if (IncludeKeywordsEnabled && ExcludeKeywordsEnabled && overlap.Count > 0)
+        {
+            errors.Add($"Remove words that appear in both title lists: {string.Join(", ", overlap)}.");
+        }
+        if (MaximumPostAgeEnabled && MaximumPostAgeHours is < 1 or > 48)
+        {
+            errors.Add("Maximum post age must be between 1 and 48 hours.");
+        }
+        if (LlmJudgeDescription.Length > MaximumDescriptionLength)
+        {
+            errors.Add($"The future AI judge description must be {MaximumDescriptionLength:N0} characters or fewer.");
+        }
+        return errors;
+    }
+
+    public void ApplyTo(AppConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        config.RuleSettingsVersion = CurrentVersion;
+        config.AllowNsfw = AllowNsfw;
+        config.SkipStickied = SkipStickied;
+        config.SkipSpoilers = SkipSpoilers;
+        config.IncludeKeywordsEnabled = IncludeKeywordsEnabled;
+        config.ExcludeKeywordsEnabled = ExcludeKeywordsEnabled;
+        config.MaximumPostAgeEnabled = MaximumPostAgeEnabled;
+        config.MaximumPostAgeHours = MaximumPostAgeHours;
+        config.IncludeKeywords = [.. IncludeKeywords];
+        config.ExcludeKeywords = [.. ExcludeKeywords];
+        config.LlmJudgeDescription = LlmJudgeDescription;
+    }
+
+    public IReadOnlyList<string> DescribeActiveRules()
+    {
+        var descriptions = new List<string>
+        {
+            AllowNsfw ? "Mature posts may pass" : "Mature posts are blocked",
+            SkipStickied ? "Pinned posts are skipped" : "Pinned posts may pass",
+            SkipSpoilers ? "Spoiler posts are skipped" : "Spoiler posts may pass"
+        };
+        if (IncludeKeywordsEnabled)
+        {
+            descriptions.Add($"Title must contain: {string.Join(", ", IncludeKeywords)}");
+        }
+        if (ExcludeKeywordsEnabled)
+        {
+            descriptions.Add($"Title cannot contain: {string.Join(", ", ExcludeKeywords)}");
+        }
+        if (MaximumPostAgeEnabled)
+        {
+            descriptions.Add($"Posts older than {MaximumPostAgeHours} hours are skipped");
+        }
+        return descriptions;
+    }
+
+    private static List<string> NormalizeValues(IEnumerable<string>? values) =>
+        (values ?? []).Select(value => value.Trim().ToLowerInvariant())
+            .Where(value => value.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+}
+
+public sealed record RulePreviewCandidate(
+    string Label,
+    string Title,
+    DateTimeOffset CreatedAt,
+    bool IsNsfw = false,
+    bool IsStickied = false,
+    bool IsSpoiler = false,
+    bool IsCrosspostable = true,
+    bool IsRemovedOrSpam = false,
+    bool IsDuplicate = false);
+
+public sealed record RulePreviewDecision(bool Survives, string ReasonCode, string Explanation);
+
+public static class PostSurvivalEvaluator
+{
+    public static RulePreviewDecision Evaluate(
+        PostSurvivalRules rules,
+        RulePreviewCandidate post,
+        DateTimeOffset now)
+    {
+        ArgumentNullException.ThrowIfNull(rules);
+        ArgumentNullException.ThrowIfNull(post);
+        if (post.IsDuplicate)
+        {
+            return Reject("DUPLICATE", "Already seen or forwarded");
+        }
+        if (post.IsRemovedOrSpam)
+        {
+            return Reject("REMOVED_OR_SPAM", "Removed, deleted, spam, or quarantined");
+        }
+        if (!post.IsCrosspostable)
+        {
+            return Reject("NATIVE_CROSSPOST_DISABLED", "Reddit does not allow a native crosspost");
+        }
+        if (rules.SkipStickied && post.IsStickied)
+        {
+            return Reject("STICKIED", "Pinned post rule is on");
+        }
+        if (!rules.AllowNsfw && post.IsNsfw)
+        {
+            return Reject("NSFW_DISABLED", "Mature-content rule is off");
+        }
+        if (rules.SkipSpoilers && post.IsSpoiler)
+        {
+            return Reject("SPOILER", "Spoiler post rule is on");
+        }
+        if (rules.MaximumPostAgeEnabled &&
+            post.CreatedAt < now.AddHours(-rules.MaximumPostAgeHours))
+        {
+            return Reject("TOO_OLD", $"Older than {rules.MaximumPostAgeHours} hours");
+        }
+
+        var title = post.Title.ToLowerInvariant();
+        if (rules.IncludeKeywordsEnabled &&
+            !rules.IncludeKeywords.Any(title.Contains))
+        {
+            return Reject("INCLUDE_KEYWORD_MISS", "Does not contain a required title word");
+        }
+        if (rules.ExcludeKeywordsEnabled &&
+            rules.ExcludeKeywords.Any(title.Contains))
+        {
+            return Reject("EXCLUDE_KEYWORD_MATCH", "Contains a blocked title word");
+        }
+        return new RulePreviewDecision(true, "PASS", "Survives every active rule");
+    }
+
+    private static RulePreviewDecision Reject(string code, string explanation) =>
+        new(false, code, explanation);
+}
+
+public sealed record ConnectionGuideProgress(
+    bool ApprovalReady,
+    bool DestinationReady,
+    bool OAuthDetailsReady,
+    bool AuthorizationReady,
+    bool ConnectionTestReady);
+
+public static class ConnectionGuideEvaluator
+{
+    public static ConnectionGuideProgress Evaluate(
+        AppConfig config,
+        bool hasRefreshToken,
+        bool connectionTestPassed)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        var destinationReady = SubredditNames.IsValid(config.DestinationSubreddit);
+        var oauthReady = !string.IsNullOrWhiteSpace(config.ClientId) &&
+                         SubredditNames.IsValidUsername(config.ContactUsername);
+        var authorized = oauthReady && hasRefreshToken;
+        return new ConnectionGuideProgress(
+            config.ApiApprovalConfirmed,
+            destinationReady,
+            oauthReady,
+            authorized,
+            authorized && destinationReady && connectionTestPassed);
+    }
 }
 
 public static class SubredditNames

@@ -1,0 +1,145 @@
+{
+  "schemaVersion": 1,
+  "behaviorVersion": "relay-rules-1",
+  "now": "2026-07-14T12:00:00.000Z",
+  "baseRules": {
+    "schemaVersion": 1,
+    "postFormat": "any",
+    "allowNsfw": false,
+    "skipPinned": true,
+    "skipSpoilers": false,
+    "maximumPostAgeHours": null,
+    "title": {
+      "requiredAny": [],
+      "blockedAny": []
+    },
+    "smartJudge": {
+      "mode": "off",
+      "description": ""
+    }
+  },
+  "baseCandidate": {
+    "id": "t3_fixture",
+    "source": "cats",
+    "title": "A rescued kitten finds a home",
+    "createdAt": "2026-07-14T11:30:00.000Z",
+    "postFormat": "mixed",
+    "nsfw": false,
+    "pinned": false,
+    "spoiler": false,
+    "removedOrSpam": false,
+    "quarantined": false,
+    "crosspostable": true,
+    "duplicate": false
+  },
+  "cases": [
+    {
+      "name": "ordinary safe candidate passes",
+      "rulesPatch": {},
+      "candidatePatch": {},
+      "expected": { "outcome": "pass", "reasonCode": "PASS" }
+    },
+    {
+      "name": "duplicate is a mandatory reject",
+      "rulesPatch": {},
+      "candidatePatch": { "duplicate": true },
+      "expected": { "outcome": "reject", "reasonCode": "DUPLICATE" }
+    },
+    {
+      "name": "removed or spam is a mandatory reject",
+      "rulesPatch": {},
+      "candidatePatch": { "removedOrSpam": true },
+      "expected": { "outcome": "reject", "reasonCode": "REMOVED_OR_SPAM" }
+    },
+    {
+      "name": "quarantined is a mandatory reject",
+      "rulesPatch": {},
+      "candidatePatch": { "quarantined": true },
+      "expected": { "outcome": "reject", "reasonCode": "QUARANTINED" }
+    },
+    {
+      "name": "non-crosspostable is a mandatory reject",
+      "rulesPatch": {},
+      "candidatePatch": { "crosspostable": false },
+      "expected": { "outcome": "reject", "reasonCode": "NATIVE_CROSSPOST_DISABLED" }
+    },
+    {
+      "name": "invalid candidate fails closed",
+      "rulesPatch": {},
+      "candidatePatch": { "source": "x" },
+      "expected": { "outcome": "reject", "reasonCode": "INVALID_CANDIDATE" }
+    },
+    {
+      "name": "mediaOnly rejects text",
+      "rulesPatch": { "postFormat": "mediaOnly" },
+      "candidatePatch": { "postFormat": "text" },
+      "expected": { "outcome": "reject", "reasonCode": "POST_FORMAT" }
+    },
+    {
+      "name": "mediaOnly accepts video",
+      "rulesPatch": { "postFormat": "mediaOnly" },
+      "candidatePatch": { "postFormat": "video" },
+      "expected": { "outcome": "pass", "reasonCode": "PASS" }
+    },
+    {
+      "name": "skipImageOnly rejects an image",
+      "rulesPatch": { "postFormat": "skipImageOnly" },
+      "candidatePatch": { "postFormat": "image" },
+      "expected": { "outcome": "reject", "reasonCode": "POST_FORMAT" }
+    },
+    {
+      "name": "skipImageOnly accepts mixed text and media",
+      "rulesPatch": { "postFormat": "skipImageOnly" },
+      "candidatePatch": { "postFormat": "mixed" },
+      "expected": { "outcome": "pass", "reasonCode": "PASS" }
+    },
+    {
+      "name": "NSFW is blocked by default",
+      "rulesPatch": {},
+      "candidatePatch": { "nsfw": true },
+      "expected": { "outcome": "reject", "reasonCode": "NSFW_DISABLED" }
+    },
+    {
+      "name": "NSFW can pass only when explicitly allowed",
+      "rulesPatch": { "allowNsfw": true },
+      "candidatePatch": { "nsfw": true },
+      "expected": { "outcome": "pass", "reasonCode": "PASS" }
+    },
+    {
+      "name": "pinned is rejected when skipPinned is enabled",
+      "rulesPatch": {},
+      "candidatePatch": { "pinned": true },
+      "expected": { "outcome": "reject", "reasonCode": "PINNED" }
+    },
+    {
+      "name": "spoiler is rejected when skipSpoilers is enabled",
+      "rulesPatch": { "skipSpoilers": true },
+      "candidatePatch": { "spoiler": true },
+      "expected": { "outcome": "reject", "reasonCode": "SPOILER" }
+    },
+    {
+      "name": "candidate older than maximum age is rejected",
+      "rulesPatch": { "maximumPostAgeHours": 24 },
+      "candidatePatch": { "createdAt": "2026-07-12T12:00:00.000Z" },
+      "expected": { "outcome": "reject", "reasonCode": "TOO_OLD" }
+    },
+    {
+      "name": "missing required title word is rejected",
+      "rulesPatch": { "title": { "requiredAny": ["recipe"], "blockedAny": [] } },
+      "candidatePatch": {},
+      "expected": { "outcome": "reject", "reasonCode": "REQUIRED_TITLE_MISS" }
+    },
+    {
+      "name": "matching one required title word passes",
+      "rulesPatch": { "title": { "requiredAny": ["kitten", "recipe"], "blockedAny": [] } },
+      "candidatePatch": {},
+      "expected": { "outcome": "pass", "reasonCode": "PASS" }
+    },
+    {
+      "name": "matching blocked title word is rejected",
+      "rulesPatch": { "title": { "requiredAny": [], "blockedAny": ["kitten"] } },
+      "candidatePatch": {},
+      "expected": { "outcome": "reject", "reasonCode": "BLOCKED_TITLE_MATCH" }
+    }
+  ]
+}

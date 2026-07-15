@@ -1,21 +1,34 @@
-export const ALLOWED_SOURCES = ['cats', 'dogs'] as const;
+import {
+  DEFAULT_RULES,
+  type CandidateFormat,
+  type RelayConfiguration,
+  type RelayRules,
+} from '../../../packages/relay-contract/src/index.ts';
+import {
+  evaluateCandidate,
+  normalizeConfiguration,
+  parseSubredditInput,
+} from '../../../packages/relay-core/src/index.ts';
+
+export const LEGACY_DEFAULT_SOURCES = ['cats', 'dogs'] as const;
+export const MAX_SOURCES = 25;
 export const LAST_RESULT_KEY = 'relay:v1:last-result';
 export const ATTENTION_INDEX_KEY = 'relay:v1:attention';
 
 const KEY_PREFIX = 'relay:v1';
-const FETCH_LIMIT = 25;
 const MAX_CROSSPOSTS_PER_RUN = 2;
 const SEEN_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 const LOCK_TTL_MS = 50 * 1000;
 
-export type AllowedSource = (typeof ALLOWED_SOURCES)[number];
-
 export type RelaySettings = {
   enabled: boolean;
   destinationConfirmation: string;
-  sources: AllowedSource[];
+  sources: string[];
+  rules: RelayRules;
   maxPerHour: number;
   maxPerDay: number;
+  scanLimitPerSource: number;
+  pollIntervalSeconds: number;
 };
 
 export type RelayPost = {
@@ -29,6 +42,8 @@ export type RelayPost = {
   spam: boolean;
   quarantined: boolean;
   spoiler: boolean;
+  crosspostable: boolean;
+  postFormat: CandidateFormat;
   crosspost(options: {
     title: string;
     subredditName: string;
@@ -62,7 +77,7 @@ export type RelayRunDependencies = {
   destination: string;
   settings: RelaySettings;
   store: RelayStore;
-  fetchNewPosts(source: AllowedSource, limit: number): Promise<RelayPost[]>;
+  fetchNewPosts(source: string, limit: number): Promise<RelayPost[]>;
   now?: () => Date;
   randomToken?: () => string;
   log?: (message: string, fields?: Readonly<Record<string, unknown>>) => void;
@@ -76,8 +91,8 @@ export type RelayRunResult = {
     | 'locked'
     | 'ok';
   destination: string;
-  sources: AllowedSource[];
-  baselinedSources: AllowedSource[];
+  sources: string[];
+  baselinedSources: string[];
   fetched: number;
   eligible: number;
   attempted: number;
@@ -90,11 +105,12 @@ export type RelayRunResult = {
   hourlyCount: number;
   dailyCount: number;
   errors: string[];
+  startedAt: string;
   completedAt: string;
 };
 
 type SourceBatch = {
-  source: AllowedSource;
+  source: string;
   posts: RelayPost[];
   baselined: boolean;
 };
@@ -120,14 +136,14 @@ type AttentionRecord = {
 };
 
 export function normalizeSubredditName(value: string): string {
-  return value.trim().replace(/^r\//i, '').toLowerCase();
+  return parseSubredditInput(value) ?? '';
 }
 
 export function loadRelaySettings(raw: Readonly<Record<string, unknown>>): RelaySettings {
   const rawSources = Array.isArray(raw.sourceSubreddits)
     ? raw.sourceSubreddits
-    : ALLOWED_SOURCES;
-  const sources = ALLOWED_SOURCES.filter((source) => rawSources.includes(source));
+    : LEGACY_DEFAULT_SOURCES;
+  const sources = normalizeSources(rawSources);
 
   return {
     enabled: raw.relayEnabled === true,
@@ -136,8 +152,31 @@ export function loadRelaySettings(raw: Readonly<Record<string, unknown>>): Relay
         ? raw.destinationConfirmation
         : '',
     sources,
+    rules: structuredClone(DEFAULT_RULES),
     maxPerHour: boundedInteger(raw.maxCrosspostsPerHour, 1, 1, 12),
     maxPerDay: boundedInteger(raw.maxCrosspostsPerDay, 1, 1, 48),
+    scanLimitPerSource: 25,
+    pollIntervalSeconds: 60,
+  };
+}
+
+export function relaySettingsFromConfiguration(
+  configuration: RelayConfiguration,
+  enabled: boolean,
+): RelaySettings {
+  const value = normalizeConfiguration(configuration);
+  return {
+    enabled,
+    destinationConfirmation: value.destination ?? '',
+    sources: value.sources
+      .filter((source) => source.enabled)
+      .map((source) => source.subreddit)
+      .slice(0, MAX_SOURCES),
+    rules: structuredClone(value.rules),
+    maxPerHour: value.limits.maxPerHour,
+    maxPerDay: value.limits.maxPerDay,
+    scanLimitPerSource: Math.min(25, value.limits.scanLimitPerSource),
+    pollIntervalSeconds: value.limits.pollIntervalSeconds,
   };
 }
 
@@ -162,22 +201,23 @@ export async function runRelayOnce(
   const log = dependencies.log ?? (() => undefined);
   const startedAt = now();
   const destination = normalizeSubredditName(dependencies.destination);
-  const result = newResult(destination, dependencies.settings.sources, startedAt);
+  const normalizedSources = normalizeSources(dependencies.settings.sources);
+  const result = newResult(destination, normalizedSources, startedAt);
 
   if (!dependencies.settings.enabled) {
     result.status = 'disabled';
     return finish(result, now());
   }
 
-  if (
-    normalizeSubredditName(dependencies.settings.destinationConfirmation) !==
-    destination
-  ) {
+  const destinationConfirmation = normalizeSubredditName(
+    dependencies.settings.destinationConfirmation,
+  );
+  if (!destination || !destinationConfirmation || destinationConfirmation !== destination) {
     result.status = 'destination-mismatch';
     return finish(result, now());
   }
 
-  const sources = dependencies.settings.sources.filter(
+  const sources = normalizedSources.filter(
     (source) => normalizeSubredditName(source) !== destination,
   );
   result.sources = sources;
@@ -201,6 +241,7 @@ export async function runRelayOnce(
       sources,
       dependencies.store,
       dependencies.fetchNewPosts,
+      dependencies.settings.scanLimitPerSource,
       startedAt,
       result,
       log,
@@ -210,6 +251,8 @@ export async function runRelayOnce(
       dependencies.store,
       startedAt,
       result,
+      dependencies.settings.rules,
+      log,
     );
 
     const hourKey = hourlyCounterKey(startedAt);
@@ -312,7 +355,7 @@ export async function runRelayOnce(
           title: post.title,
           subredditName: destination,
           sendreplies: false,
-          nsfw: false,
+          nsfw: post.nsfw,
           spoiler: post.spoiler,
           runAs: 'APP',
         });
@@ -407,9 +450,10 @@ export async function runRelayOnce(
 }
 
 async function fetchSourceBatches(
-  sources: AllowedSource[],
+  sources: string[],
   store: RelayStore,
   fetchNewPosts: RelayRunDependencies['fetchNewPosts'],
+  fetchLimit: number,
   now: Date,
   result: RelayRunResult,
   log: NonNullable<RelayRunDependencies['log']>,
@@ -418,7 +462,7 @@ async function fetchSourceBatches(
     sources.map(async (source): Promise<SourceBatch> => {
       const [baseline, posts] = await Promise.all([
         store.get(baselineKey(source)),
-        fetchNewPosts(source, FETCH_LIMIT),
+        fetchNewPosts(source, fetchLimit),
       ]);
       result.fetched += posts.length;
 
@@ -476,6 +520,8 @@ async function collectCandidates(
   store: RelayStore,
   now: Date,
   result: RelayRunResult,
+  rules: RelayRules,
+  log: NonNullable<RelayRunDependencies['log']>,
 ): Promise<RelayPost[]> {
   const candidates: RelayPost[] = [];
   const ids = new Set<string>();
@@ -486,13 +532,38 @@ async function collectCandidates(
       if (ids.has(post.id)) continue;
       ids.add(post.id);
 
-      if (isUnsafe(post)) {
-        const recorded = await store.set(seenKey(post.id), 'skipped:unsafe', {
+      const existing = await store.get(seenKey(post.id));
+      const decision = evaluateCandidate(rules, {
+        id: post.id,
+        source: post.subredditName,
+        title: post.title,
+        createdAt: post.createdAt.toISOString(),
+        postFormat: post.postFormat,
+        nsfw: post.nsfw,
+        pinned: post.stickied,
+        spoiler: post.spoiler,
+        removedOrSpam: post.removed || post.spam,
+        quarantined: post.quarantined,
+        crosspostable: post.crosspostable,
+        duplicate: existing !== undefined,
+      }, now);
+
+      if (decision.outcome !== 'pass') {
+        if (decision.reasonCode === 'DUPLICATE') {
+          result.skippedDuplicate += 1;
+          continue;
+        }
+        const recorded = await store.set(seenKey(post.id), `skipped:${decision.reasonCode}`, {
           nx: true,
           expiration: new Date(now.getTime() + SEEN_TTL_MS),
         });
         if (recorded) result.skippedUnsafe += 1;
         else result.skippedDuplicate += 1;
+        log('post-rejected', {
+          source: post.subredditName,
+          sourcePostId: post.id,
+          reasonCode: decision.reasonCode,
+        });
         continue;
       }
 
@@ -583,19 +654,9 @@ function advanceCursor(cursor: SourceCursor, posts: RelayPost[]): SourceCursor {
   };
 }
 
-function isUnsafe(post: RelayPost): boolean {
-  return (
-    post.nsfw ||
-    post.stickied ||
-    post.removed ||
-    post.spam ||
-    post.quarantined
-  );
-}
-
 function newResult(
   destination: string,
-  sources: AllowedSource[],
+  sources: string[],
   now: Date,
 ): RelayRunResult {
   return {
@@ -615,6 +676,7 @@ function newResult(
     hourlyCount: 0,
     dailyCount: 0,
     errors: [],
+    startedAt: now.toISOString(),
     completedAt: now.toISOString(),
   };
 }
@@ -633,11 +695,22 @@ function boundedInteger(
   return isIntegerInRange(value, minimum, maximum) ? value : fallback;
 }
 
+function normalizeSources(values: readonly unknown[]): string[] {
+  const sources = new Set<string>();
+  for (const value of values) {
+    if (typeof value !== 'string') continue;
+    const source = parseSubredditInput(value);
+    if (source) sources.add(source);
+    if (sources.size >= MAX_SOURCES) break;
+  }
+  return [...sources];
+}
+
 function safeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error ?? 'unknown error');
 }
 
-function baselineKey(source: AllowedSource): string {
+function baselineKey(source: string): string {
   return `${KEY_PREFIX}:baseline:${source}`;
 }
 

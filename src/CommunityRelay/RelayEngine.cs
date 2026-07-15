@@ -641,30 +641,44 @@ public sealed class RelayEngine
 
     private bool TryFilter(RelayPost post, out string reason)
     {
+        var rules = PostSurvivalRules.FromConfig(_config);
         if (!post.IsCrosspostable)
         {
             reason = "NATIVE_CROSSPOST_DISABLED";
             return false;
         }
-        if (_config.SkipStickied && post.IsStickied)
+        if (rules.SkipStickied && post.IsStickied)
         {
             reason = "STICKIED";
             return false;
         }
-        if (!_config.AllowNsfw && post.IsNsfw)
+        if (!rules.AllowNsfw && post.IsNsfw)
         {
             reason = "NSFW_DISABLED";
             return false;
         }
 
+        if (rules.SkipSpoilers && post.IsSpoiler)
+        {
+            reason = "SPOILER";
+            return false;
+        }
+        if (rules.MaximumPostAgeEnabled &&
+            post.CreatedAt < _clock().AddHours(-rules.MaximumPostAgeHours))
+        {
+            reason = "TOO_OLD";
+            return false;
+        }
+
         var title = post.Title.ToLowerInvariant();
-        if (_config.IncludeKeywords.Count > 0 &&
-            !_config.IncludeKeywords.Any(title.Contains))
+        if (rules.IncludeKeywordsEnabled &&
+            !rules.IncludeKeywords.Any(title.Contains))
         {
             reason = "INCLUDE_KEYWORD_MISS";
             return false;
         }
-        if (_config.ExcludeKeywords.Any(title.Contains))
+        if (rules.ExcludeKeywordsEnabled &&
+            rules.ExcludeKeywords.Any(title.Contains))
         {
             reason = "EXCLUDE_KEYWORD_MATCH";
             return false;

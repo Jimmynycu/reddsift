@@ -8,12 +8,12 @@ test nor this repository proves Reddit approval for broader use.
 | Requirement | Evidence | Current status |
 |---|---|---|
 | Installable Windows app | Self-contained x64 setup, clean in-workspace install, runtime/hash checks, and installed UI launch | Verified: expanded installer report is `verified: true`; exact final evidence is recorded below |
-| Immediate safe use | Offline demo test baselines synthetic history, then detects a new synthetic post without Reddit traffic | Verified in the 25/25 Windows self-test suite; final installed UI launch is part of installer verification |
+| Immediate safe use | Offline demo test baselines synthetic history, then detects a new synthetic post without Reddit traffic | Verified in the 28/28 Windows self-test suite; final installed UI launch is part of installer verification |
 | `r/cats` + `r/dogs` discovery | Defaults plus first-run/two-source engine coverage | Verified locally and in the private Devvit test: both sources baselined 25 posts and later polls fetched both feeds |
 | Native forwarding | Windows contract test emits only a native crosspost request; Devvit calls documented `Post.crosspost`; neither has a copy/link fallback | Devvit live test created one attributed native `r/cats` crosspost; live Windows endpoint remains experimental and untested |
 | No historical flood | Baseline, bounded-window, creation-cutoff, and 49-hour low-volume replay tests | Verified locally |
 | Duplicate safety | One desktop instance, preserved write-ahead state, first-seen fingerprints, reconciliation, terminal ambiguous outcomes, and no automatic re-POST after dispatch | Verified across repeated discovery, engine replacement, and restart tests. This is an at-most-once **attempt** design while state is preserved, not an exactly-once guarantee after manual state deletion or external mutation |
-| Filters | Source, include/exclude title keywords, NSFW, sticky, and fail-closed crosspostable gates | Verified locally |
+| Filters | Source, toggle-controlled include/exclude title keywords, NSFW, sticky, spoiler, maximum-age, and fail-closed crosspostable gates | Verified locally; future AI description is proven inert |
 | Near-real-time POC | Two-source sweep plus one-minute Devvit scheduler; no stream or guaranteed push semantics | One later eligible post was detected on a minute poll; latency guarantees remain unproven |
 | Safe credentials and links | No password; DPAPI refresh token/optional secret; sanitized logs; API-returned destination URL ignored in favor of a canonical Reddit URL | Verified locally on Windows |
 | Rate and spam controls | Persisted 80-QPM listing pacing, 15-second write spacing, rate-header/`Retry-After` pauses, hourly/daily caps, and stop/close quiescence | Verified across one-shot actions, engine instances, and restart tests |
@@ -36,7 +36,7 @@ tool state, and app data beneath `G:\Try_out` and reject reparse-point escapes.
 
 Latest pre-package results on 2026-07-14:
 
-- Windows Release build: 0 warnings, 0 errors; 25/25 checks passed.
+- Windows Release build: 0 warnings, 0 errors; 28/28 checks passed.
 - Devvit: schema valid, strict typecheck passed, 16/16 checks passed,
   production bundle built, and `npm audit` found 0 vulnerabilities.
 - These local wrappers do not change Reddit state. The separately authorized
@@ -46,8 +46,8 @@ Latest pre-package results on 2026-07-14:
 ## Final installer evidence
 
 - Setup: `artifacts\installer\CommunityRelayPOC-Setup.exe`
-- Size: `141,652,333` bytes
-- SHA-256: `F5ECCE7A7B830F613E69A87DA4323830BDBCD96688D595E8F208C1258BF4FA95`
+- Size: `141,667,693` bytes
+- SHA-256: `C631649143E0BE9397BF4B59F096B77B7887F47BD6EE2A9D1F2B26B6CFC583CA`
 - Signature: `NotSigned` (known POC distribution limitation)
 - Version/RID: `0.1.0` / `win-x64`
 - Embedded app and setup runtimes: `Microsoft.NETCore.App 8.0.28` and

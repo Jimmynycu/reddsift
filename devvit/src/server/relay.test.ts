@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { DEFAULT_RULES } from '../../../packages/relay-contract/src/index.ts';
 import {
   ATTENTION_INDEX_KEY,
   loadRelaySettings,
@@ -123,8 +124,11 @@ const defaultSettings: RelaySettings = {
   enabled: true,
   destinationConfirmation: 'testdest',
   sources: ['cats', 'dogs'],
+  rules: structuredClone(DEFAULT_RULES),
   maxPerHour: 6,
   maxPerDay: 24,
+  scanLimitPerSource: 25,
+  pollIntervalSeconds: 60,
 };
 
 function atMinutes(minutes: number): Date {
@@ -151,6 +155,8 @@ function makePost(
     spam: false,
     quarantined: false,
     spoiler: false,
+    crosspostable: true,
+    postFormat: 'link',
     ...postOverrides,
     crosspost: async (options) => {
       crossposts.push({ id, options });
@@ -180,7 +186,7 @@ async function seedCursor(
 test('first run baselines every source and forwards no existing posts', async () => {
   const store = new FakeStore();
   const crossposts: CrosspostCall[] = [];
-  const posts = {
+  const posts: Record<string, RelayPost[]> = {
     cats: [makePost('t3_cat_old', 'cats', crossposts, { createdAt: atMinutes(-5) })],
     dogs: [makePost('t3_dog_old', 'dogs', crossposts, { createdAt: atMinutes(-4) })],
   };
@@ -189,7 +195,7 @@ test('first run baselines every source and forwards no existing posts', async ()
     destination: 'testdest',
     settings: defaultSettings,
     store,
-    fetchNewPosts: async (source) => posts[source],
+    fetchNewPosts: async (source) => posts[source] ?? [],
     now: () => store.now(),
     randomToken: () => 'lock-one',
   });
@@ -339,6 +345,97 @@ test('later run only creates native SFW non-stickied crossposts', async () => {
       runAs: 'APP',
     },
   });
+});
+
+test('canonical configurable rules decide every candidate before native crosspost', async () => {
+  const store = new FakeStore();
+  const crossposts: CrosspostCall[] = [];
+  await seedCursor(store, 'cats');
+  const ruleNow = new Date(fixedNow.getTime() + 48 * 60 * 60 * 1000);
+  const recent = new Date(ruleNow.getTime() - 60 * 60 * 1000);
+  const rules = {
+    ...structuredClone(DEFAULT_RULES),
+    postFormat: 'mediaOnly' as const,
+    allowNsfw: true,
+    skipPinned: false,
+    skipSpoilers: true,
+    maximumPostAgeHours: 24,
+    title: { requiredAny: ['rescue'], blockedAny: ['sale'] },
+  };
+  const posts = [
+    makePost('t3_pass', 'cats', crossposts, {
+      title: 'Rescue story',
+      createdAt: recent,
+      postFormat: 'video',
+      nsfw: true,
+      stickied: true,
+    }),
+    makePost('t3_text', 'cats', crossposts, {
+      title: 'Rescue guide', createdAt: recent, postFormat: 'text',
+    }),
+    makePost('t3_required', 'cats', crossposts, {
+      title: 'A happy update', createdAt: recent, postFormat: 'video',
+    }),
+    makePost('t3_blocked', 'cats', crossposts, {
+      title: 'Rescue sale', createdAt: recent, postFormat: 'video',
+    }),
+    makePost('t3_spoiler_rule', 'cats', crossposts, {
+      title: 'Rescue surprise', createdAt: recent, postFormat: 'video', spoiler: true,
+    }),
+    makePost('t3_old_rule', 'cats', crossposts, {
+      title: 'Rescue archive', createdAt: atMinutes(1), postFormat: 'video',
+    }),
+    makePost('t3_no_crosspost', 'cats', crossposts, {
+      title: 'Rescue photo', createdAt: recent, postFormat: 'image', crosspostable: false,
+    }),
+  ];
+
+  const result = await runRelayOnce({
+    destination: 'testdest',
+    settings: { ...defaultSettings, sources: ['cats'], rules },
+    store,
+    fetchNewPosts: async () => posts,
+    now: () => ruleNow,
+    randomToken: () => 'canonical-rules',
+  });
+
+  assert.equal(result.crossposted, 1);
+  assert.equal(result.skippedUnsafe, 6);
+  assert.deepEqual(crossposts, [{
+    id: 't3_pass',
+    options: {
+      title: 'Rescue story',
+      subredditName: 'testdest',
+      sendreplies: false,
+      nsfw: true,
+      spoiler: false,
+      runAs: 'APP',
+    },
+  }]);
+  assert.match((await store.get('relay:v1:seen:t3_text')) ?? '', /POST_FORMAT/);
+  assert.match((await store.get('relay:v1:seen:t3_no_crosspost')) ?? '', /NATIVE_CROSSPOST_DISABLED/);
+});
+
+test('runtime normalizes, deduplicates, and caps arbitrary sources at twenty-five', async () => {
+  const sources = [
+    'r/Cats',
+    'cats',
+    ...Array.from({ length: 30 }, (_, index) => `topic_${index}`),
+  ];
+  const result = await runRelayOnce({
+    destination: 'testdest',
+    settings: { ...defaultSettings, enabled: false, sources },
+    store: new FakeStore(),
+    fetchNewPosts: async () => {
+      throw new Error('disabled relay must not poll');
+    },
+    now: () => fixedNow,
+  });
+
+  assert.equal(result.status, 'disabled');
+  assert.equal(result.sources.length, 25);
+  assert.equal(result.sources[0], 'cats');
+  assert.equal(new Set(result.sources).size, result.sources.length);
 });
 
 test('ambiguous write is counted before dispatch and remains terminal across restart', async () => {
@@ -610,21 +707,24 @@ test('destination mismatch and overlapping invocation both avoid polling', async
   assert.equal(lockedFetches, 0);
 });
 
-test('settings parser allowlists sources and restores conservative invalid caps', () => {
+test('settings parser normalizes arbitrary sources and restores conservative invalid caps', () => {
   assert.deepEqual(
     loadRelaySettings({
       relayEnabled: true,
       destinationConfirmation: 'r/TestDest',
-      sourceSubreddits: ['cats', 'not-allowed', 'dogs'],
+      sourceSubreddits: ['cats', 'not_allowed', 'dogs'],
       maxCrosspostsPerHour: 999,
       maxCrosspostsPerDay: 0,
     }),
     {
       enabled: true,
       destinationConfirmation: 'r/TestDest',
-      sources: ['cats', 'dogs'],
+      sources: ['cats', 'not_allowed', 'dogs'],
+      rules: DEFAULT_RULES,
       maxPerHour: 1,
       maxPerDay: 1,
+      scanLimitPerSource: 25,
+      pollIntervalSeconds: 60,
     },
   );
 
@@ -632,7 +732,10 @@ test('settings parser allowlists sources and restores conservative invalid caps'
     enabled: false,
     destinationConfirmation: '',
     sources: ['cats', 'dogs'],
+    rules: DEFAULT_RULES,
     maxPerHour: 1,
     maxPerDay: 1,
+    scanLimitPerSource: 25,
+    pollIntervalSeconds: 60,
   });
 });

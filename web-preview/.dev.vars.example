@@ -1,0 +1,4 @@
+# Copy this file to .dev.vars only after Reddit grants External Endpoints access.
+# .dev.vars is ignored and must never be committed.
+DEVVIT_CONTROL_BASE_URL=https://app-slug-subreddit-id-external.devvit.net/external/control/v1
+DEVVIT_CONTROL_TOKEN=replace-with-a-server-only-managed-token

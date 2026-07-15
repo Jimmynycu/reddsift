@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 
@@ -20,6 +21,11 @@ public partial class MainWindow : Window
     private Task? _operationTask;
     private bool _operationBusy;
     private bool _closeAfterQuiescence;
+    private bool _formReady;
+    private bool _rulesDirty;
+    private bool _sourcesDirty;
+    private bool _connectionDirty;
+    private string? _verifiedConnectionFingerprint;
 
     public MainWindow()
     {
@@ -32,14 +38,20 @@ public partial class MainWindow : Window
         _secretStore = CreateSecretStoreWithRecovery();
         _config = _configService.Load();
         PopulateForm(_config);
+        _formReady = true;
         UpdateModeSummary();
+        UpdateRuleSummary();
+        UpdateSourceSummary();
+        UpdateConnectionGuide();
         AddActivity(new RelayEvent(
             DateTimeOffset.Now,
             RelayEventLevel.Info,
-            "Ready. Run the offline demo or complete Setup for approved API access."));
+            "Ready. Run the offline demo or use the Connection guide for approved API access."));
     }
 
     public ObservableCollection<ActivityItem> Activity { get; } = [];
+    public ObservableCollection<string> SourceCommunities { get; } = [];
+    public ObservableCollection<RulePreviewItem> RulePreviewResults { get; } = [];
 
     private static StateStore CreateStateStoreWithRecovery()
     {
@@ -94,12 +106,19 @@ public partial class MainWindow : Window
 
     private async void RunDemoButton_Click(object sender, RoutedEventArgs e)
     {
+        var demoConfig = _config.Copy();
+        demoConfig.DemoMode = true;
+        demoConfig.DryRun = true;
+        _configService.Save(demoConfig);
+        _config = demoConfig;
+        _formReady = false;
         DemoModeCheckBox.IsChecked = true;
         DryRunCheckBox.IsChecked = true;
-        if (!SaveSettings(showConfirmation: false))
-        {
-            return;
-        }
+        _formReady = true;
+        _connectionDirty = !ConnectionFormMatchesConfig();
+        UpdateConnectionDraftStatus();
+        UpdateModeSummary();
+        UpdateConnectionGuide();
 
         await RunOperationAsync("Running offline demo…", async cancellationToken =>
         {
@@ -111,7 +130,7 @@ public partial class MainWindow : Window
 
     private async void RunOnceButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!SaveSettings(showConfirmation: true))
+        if (!EnsureSavedConfiguration(confirmLive: true))
         {
             return;
         }
@@ -130,7 +149,7 @@ public partial class MainWindow : Window
 
     private async void TestOneButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!SaveSettings(showConfirmation: true))
+        if (!EnsureSavedConfiguration(confirmLive: false))
         {
             return;
         }
@@ -162,7 +181,7 @@ public partial class MainWindow : Window
 
     private void StartButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_relayTask is { IsCompleted: false } || !SaveSettings(showConfirmation: true))
+        if (_relayTask is { IsCompleted: false } || !EnsureSavedConfiguration(confirmLive: true))
         {
             return;
         }
@@ -223,23 +242,10 @@ public partial class MainWindow : Window
 
     private async void AuthorizeButton_Click(object sender, RoutedEventArgs e)
     {
-        try
+        if (!SaveConnectionSettings(showConfirmation: false, forceLiveValidation: true))
         {
-            ReadFormIntoConfig();
-        }
-        catch (FormatException exception)
-        {
-            MessageBox.Show(exception.Message, "Invalid number", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        var errors = _config.Normalize().Validate(requireLiveFields: true);
-        if (errors.Count > 0)
-        {
-            ShowValidationErrors(errors);
-            return;
-        }
-        _configService.Save(_config);
-        SaveEnteredClientSecret();
 
         await RunOperationAsync("Waiting for browser authorization…", async cancellationToken =>
         {
@@ -249,6 +255,7 @@ public partial class MainWindow : Window
             {
                 SecretStoredText.Text = "Authorization token stored with Windows DPAPI.";
                 ClientSecretPasswordBox.Clear();
+                UpdateConnectionGuide();
             });
             AddActivity(new RelayEvent(
                 DateTimeOffset.Now,
@@ -259,7 +266,7 @@ public partial class MainWindow : Window
 
     private async void TestConnectionButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!SaveSettings(showConfirmation: true))
+        if (!SaveConnectionSettings(showConfirmation: true, forceLiveValidation: false))
         {
             return;
         }
@@ -270,6 +277,11 @@ public partial class MainWindow : Window
             var identity = client.IsDemo
                 ? await client.ValidateAsync("demo_animals", cancellationToken)
                 : await ValidateLiveDestinationAsync(client, cancellationToken);
+            if (!client.IsDemo)
+            {
+                _verifiedConnectionFingerprint = CreateConnectionFingerprint(_config);
+            }
+            Dispatcher.Invoke(UpdateConnectionGuide);
             AddActivity(new RelayEvent(
                 DateTimeOffset.Now,
                 RelayEventLevel.Success,
@@ -290,6 +302,7 @@ public partial class MainWindow : Window
             return;
         }
         _secretStore.ClearAuthorization();
+        _verifiedConnectionFingerprint = null;
         SecretStoredText.Text = _secretStore.HasClientSecret
             ? "Client secret is DPAPI-encrypted; no authorization token is stored."
             : "No client secret or authorization token is stored.";
@@ -297,99 +310,106 @@ public partial class MainWindow : Window
             DateTimeOffset.Now,
             RelayEventLevel.Info,
             "Encrypted Reddit authorization token removed."));
+        UpdateConnectionGuide();
     }
 
     private void SaveButton_Click(object sender, RoutedEventArgs e)
     {
-        if (SaveSettings(showConfirmation: true))
+        if (SaveConnectionSettings(showConfirmation: true, forceLiveValidation: false))
         {
             AddActivity(new RelayEvent(
                 DateTimeOffset.Now,
                 RelayEventLevel.Success,
-                "Settings saved. No Reddit post was created."));
+                "Connection settings saved. No Reddit post was created."));
             SetStatus(_config.DemoMode ? "Demo ready" : _config.DryRun ? "Dry run ready" : "Live ready", false);
         }
     }
 
-    private bool SaveSettings(bool showConfirmation)
+    private bool SaveConnectionSettings(bool showConfirmation, bool forceLiveValidation)
     {
-        try
-        {
-            ReadFormIntoConfig();
-        }
-        catch (FormatException exception)
-        {
-            MessageBox.Show(exception.Message, "Invalid number", MessageBoxButton.OK, MessageBoxImage.Warning);
-            return false;
-        }
+        var candidate = _config.Copy();
+        candidate.ClientId = ClientIdTextBox.Text;
+        candidate.ContactUsername = ContactUsernameTextBox.Text;
+        candidate.DestinationSubreddit = DestinationTextBox.Text;
+        candidate.DemoMode = DemoModeCheckBox.IsChecked == true;
+        candidate.DryRun = DryRunCheckBox.IsChecked == true;
+        candidate.ApiApprovalConfirmed = ApiApprovalCheckBox.IsChecked == true;
+        candidate.PrivateDestinationConfirmed = PrivateDestinationCheckBox.IsChecked == true;
+        candidate.ModeratorConfirmed = ModeratorCheckBox.IsChecked == true;
+        candidate.Normalize();
 
-        var errors = _config.Normalize().Validate(requireLiveFields: !_config.DemoMode);
+        var errors = candidate.Validate(
+            requireLiveFields: forceLiveValidation || !candidate.DemoMode);
         if (errors.Count > 0)
         {
             ShowValidationErrors(errors);
             return false;
         }
 
-        if (showConfirmation && !_config.DemoMode && !_config.DryRun)
+        if (showConfirmation && !candidate.DemoMode && !candidate.DryRun)
         {
             var response = MessageBox.Show(
-                $"Enable live writes to r/{_config.DestinationSubreddit}?\n\n" +
-                $"The app may create up to {_config.MaxForwardsPerHour} native crossposts per hour " +
-                $"and {_config.MaxForwardsPerDay} per day. It sends the title required for a native crosspost, but never downloads or re-uploads the source body or media.",
+                $"Enable live writes to r/{candidate.DestinationSubreddit}?\n\n" +
+                $"The app may create up to {candidate.MaxForwardsPerHour} native crossposts per hour " +
+                $"and {candidate.MaxForwardsPerDay} per day. It sends the title required for a native crosspost, but never downloads or re-uploads the source body or media.",
                 "Confirm live mode",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning);
             if (response != MessageBoxResult.Yes)
             {
+                _formReady = false;
                 DryRunCheckBox.IsChecked = true;
-                _config.DryRun = true;
+                _formReady = true;
                 return false;
             }
         }
 
-        _configService.Save(_config);
+        _configService.Save(candidate);
         SaveEnteredClientSecret();
+        var fingerprintChanged = !string.Equals(
+            CreateConnectionFingerprint(_config),
+            CreateConnectionFingerprint(candidate),
+            StringComparison.Ordinal);
+        _config = candidate;
+        if (fingerprintChanged)
+        {
+            _verifiedConnectionFingerprint = null;
+        }
+        _connectionDirty = false;
+        ConnectionDraftStatusText.Text = "All connection changes are saved";
+        ConnectionDraftStatusText.Foreground = (Brush)FindResource("MutedBrush");
         UpdateModeSummary();
+        UpdateConnectionGuide();
         return true;
-    }
-
-    private void ReadFormIntoConfig()
-    {
-        _config.ClientId = ClientIdTextBox.Text;
-        _config.ContactUsername = ContactUsernameTextBox.Text;
-        _config.DestinationSubreddit = DestinationTextBox.Text;
-        _config.Sources = SplitValues(SourcesTextBox.Text, allowComma: true);
-        _config.IncludeKeywords = SplitValues(IncludeKeywordsTextBox.Text, allowComma: true);
-        _config.ExcludeKeywords = SplitValues(ExcludeKeywordsTextBox.Text, allowComma: true);
-        _config.PollIntervalSeconds = ParseInteger(PollIntervalTextBox.Text, "Poll interval");
-        _config.ScanLimitPerSource = ParseInteger(ScanLimitTextBox.Text, "Scan limit");
-        _config.MaxForwardsPerHour = ParseInteger(HourlyCapTextBox.Text, "Hourly cap");
-        _config.MaxForwardsPerDay = ParseInteger(DailyCapTextBox.Text, "Daily cap");
-        _config.DemoMode = DemoModeCheckBox.IsChecked == true;
-        _config.DryRun = DryRunCheckBox.IsChecked == true;
-        _config.AllowNsfw = AllowNsfwCheckBox.IsChecked == true;
-        _config.SkipStickied = SkipStickiedCheckBox.IsChecked == true;
-        _config.ApiApprovalConfirmed = ApiApprovalCheckBox.IsChecked == true;
-        _config.PrivateDestinationConfirmed = PrivateDestinationCheckBox.IsChecked == true;
-        _config.ModeratorConfirmed = ModeratorCheckBox.IsChecked == true;
     }
 
     private void PopulateForm(AppConfig config)
     {
+        var rules = PostSurvivalRules.FromConfig(config).Normalize();
         ClientIdTextBox.Text = config.ClientId;
         ContactUsernameTextBox.Text = config.ContactUsername;
         DestinationTextBox.Text = config.DestinationSubreddit;
-        SourcesTextBox.Text = string.Join(Environment.NewLine, config.Sources);
-        IncludeKeywordsTextBox.Text = string.Join(", ", config.IncludeKeywords);
-        ExcludeKeywordsTextBox.Text = string.Join(", ", config.ExcludeKeywords);
+        SourceCommunities.Clear();
+        foreach (var source in config.Sources)
+        {
+            SourceCommunities.Add(source);
+        }
+        IncludeKeywordsTextBox.Text = string.Join(", ", rules.IncludeKeywords);
+        ExcludeKeywordsTextBox.Text = string.Join(", ", rules.ExcludeKeywords);
         PollIntervalTextBox.Text = config.PollIntervalSeconds.ToString();
         ScanLimitTextBox.Text = config.ScanLimitPerSource.ToString();
         HourlyCapTextBox.Text = config.MaxForwardsPerHour.ToString();
         DailyCapTextBox.Text = config.MaxForwardsPerDay.ToString();
         DemoModeCheckBox.IsChecked = config.DemoMode;
         DryRunCheckBox.IsChecked = config.DryRun;
-        AllowNsfwCheckBox.IsChecked = config.AllowNsfw;
-        SkipStickiedCheckBox.IsChecked = config.SkipStickied;
+        AllowNsfwCheckBox.IsChecked = rules.AllowNsfw;
+        SkipStickiedCheckBox.IsChecked = rules.SkipStickied;
+        SkipSpoilersCheckBox.IsChecked = rules.SkipSpoilers;
+        IncludeKeywordsToggle.IsChecked = rules.IncludeKeywordsEnabled;
+        ExcludeKeywordsToggle.IsChecked = rules.ExcludeKeywordsEnabled;
+        MaximumPostAgeToggle.IsChecked = rules.MaximumPostAgeEnabled;
+        MaximumPostAgeTextBox.Text = rules.MaximumPostAgeHours.ToString();
+        LlmJudgeDescriptionTextBox.Text = rules.LlmJudgeDescription;
         ApiApprovalCheckBox.IsChecked = config.ApiApprovalConfirmed;
         PrivateDestinationCheckBox.IsChecked = config.PrivateDestinationConfirmed;
         ModeratorCheckBox.IsChecked = config.ModeratorConfirmed;
@@ -399,6 +419,418 @@ public partial class MainWindow : Window
                 ? "Client secret is DPAPI-encrypted; no authorization token is stored."
                 : "No client secret or authorization token is stored.";
     }
+
+    private void NavigationList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (MainTabs is not null && NavigationList.SelectedIndex >= 0)
+        {
+            MainTabs.SelectedIndex = NavigationList.SelectedIndex;
+        }
+    }
+
+    private void NavigateTo(int index)
+    {
+        MainTabs.SelectedIndex = index;
+        NavigationList.SelectedIndex = index;
+    }
+
+    private void RuleForm_Changed(object sender, RoutedEventArgs e) => MarkRulesDirty();
+
+    private void RuleText_Changed(object sender, TextChangedEventArgs e) => MarkRulesDirty();
+
+    private void MarkRulesDirty()
+    {
+        if (!_formReady)
+        {
+            return;
+        }
+        _rulesDirty = true;
+        RulesDraftStatusText.Text = "Unsaved rule changes";
+        RulesDraftStatusText.Foreground = (Brush)FindResource("WarningBrush");
+        UpdateRuleSummary();
+    }
+
+    private void SaveRulesButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!TryReadRuleDraft(showErrors: true, out var rules))
+        {
+            return;
+        }
+
+        var candidate = _config.Copy();
+        try
+        {
+            candidate.PollIntervalSeconds = ParseInteger(PollIntervalTextBox.Text, "Check interval");
+            candidate.ScanLimitPerSource = ParseInteger(ScanLimitTextBox.Text, "Posts scanned per source");
+            candidate.MaxForwardsPerHour = ParseInteger(HourlyCapTextBox.Text, "Hourly cap");
+            candidate.MaxForwardsPerDay = ParseInteger(DailyCapTextBox.Text, "Daily cap");
+        }
+        catch (FormatException exception)
+        {
+            MessageBox.Show(exception.Message, "Check safety limits", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        var errors = ValidateSafetyLimits(candidate).ToList();
+        rules.ApplyTo(candidate);
+        errors.AddRange(candidate.Validate(requireLiveFields: false));
+        errors = errors.Distinct(StringComparer.Ordinal).ToList();
+        if (errors.Count > 0)
+        {
+            ShowValidationErrors(errors);
+            return;
+        }
+
+        if (!ConfirmLiveConfigurationChange("survival rules"))
+        {
+            return;
+        }
+
+        _configService.Save(candidate);
+        _config = candidate.Normalize();
+        _rulesDirty = false;
+        RulesDraftStatusText.Text = "Rules submitted locally • hosted connection pending";
+        RulesDraftStatusText.Foreground = (Brush)FindResource("SuccessBrush");
+        UpdateRuleSummary();
+        UpdateModeSummary();
+        AddActivity(new RelayEvent(
+            DateTimeOffset.Now,
+            RelayEventLevel.Success,
+            "Post survival rules saved locally. No Reddit or OpenAI request was made."));
+        SetStatus("Rules saved locally", isError: false);
+    }
+
+    private void PreviewRulesButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!TryReadRuleDraft(showErrors: true, out var rules))
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var samples = new[]
+        {
+            new RulePreviewCandidate("Fresh rescue post", "Friendly animal rescue update", now.AddHours(-1)),
+            new RulePreviewCandidate("Pinned discussion", "Weekly animal discussion", now.AddHours(-1), IsStickied: true),
+            new RulePreviewCandidate("Spoiler post", "Animal movie ending and reaction", now.AddHours(-2), IsSpoiler: true),
+            new RulePreviewCandidate("Mature post", "Animal care question", now.AddHours(-1), IsNsfw: true),
+            new RulePreviewCandidate("Old post", "Helpful animal guide", now.AddHours(-49))
+        };
+        RulePreviewResults.Clear();
+        foreach (var sample in samples)
+        {
+            var decision = PostSurvivalEvaluator.Evaluate(rules, sample, now);
+            RulePreviewResults.Add(new RulePreviewItem(
+                sample.Label,
+                decision.Survives ? "PASS" : "REJECT",
+                decision.Explanation));
+        }
+        RulePreviewCard.Visibility = Visibility.Visible;
+    }
+
+    private bool TryReadRuleDraft(bool showErrors, out PostSurvivalRules rules)
+    {
+        var savedRules = PostSurvivalRules.FromConfig(_config);
+        var maxAge = savedRules.MaximumPostAgeHours;
+        if (MaximumPostAgeToggle.IsChecked == true ||
+            int.TryParse(MaximumPostAgeTextBox.Text.Trim(), out _))
+        {
+            try
+            {
+                maxAge = ParseInteger(MaximumPostAgeTextBox.Text, "Maximum post age");
+            }
+            catch (FormatException exception)
+            {
+                if (showErrors)
+                {
+                    MessageBox.Show(exception.Message, "Check rules", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+                rules = savedRules;
+                return false;
+            }
+        }
+
+        rules = new PostSurvivalRules
+        {
+            AllowNsfw = AllowNsfwCheckBox.IsChecked == true,
+            SkipStickied = SkipStickiedCheckBox.IsChecked == true,
+            SkipSpoilers = SkipSpoilersCheckBox.IsChecked == true,
+            IncludeKeywordsEnabled = IncludeKeywordsToggle.IsChecked == true,
+            ExcludeKeywordsEnabled = ExcludeKeywordsToggle.IsChecked == true,
+            MaximumPostAgeEnabled = MaximumPostAgeToggle.IsChecked == true,
+            MaximumPostAgeHours = maxAge,
+            IncludeKeywords = SplitValues(IncludeKeywordsTextBox.Text, allowComma: true),
+            ExcludeKeywords = SplitValues(ExcludeKeywordsTextBox.Text, allowComma: true),
+            LlmJudgeDescription = LlmJudgeDescriptionTextBox.Text
+        }.Normalize();
+
+        var errors = rules.Validate();
+        if (errors.Count > 0)
+        {
+            if (showErrors)
+            {
+                ShowValidationErrors(errors);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    private void UpdateRuleSummary()
+    {
+        if (!TryReadRuleDraft(showErrors: false, out var rules))
+        {
+            RulesSummaryText.Text = "Finish the highlighted rule details to see a complete summary.";
+            return;
+        }
+        RulesSummaryText.Text = string.Join(
+            Environment.NewLine,
+            rules.DescribeActiveRules().Select(description => $"• {description}"));
+    }
+
+    private static IReadOnlyList<string> ValidateSafetyLimits(AppConfig candidate)
+    {
+        var errors = new List<string>();
+        if (candidate.PollIntervalSeconds is < 30 or > 3600)
+        {
+            errors.Add("Check interval must be between 30 and 3,600 seconds.");
+        }
+        if (candidate.ScanLimitPerSource is < 1 or > 100)
+        {
+            errors.Add("Posts scanned per source must be between 1 and 100.");
+        }
+        if (candidate.MaxForwardsPerHour is < 1 or > 30)
+        {
+            errors.Add("Hourly cap must be between 1 and 30.");
+        }
+        if (candidate.MaxForwardsPerDay is < 1 or > 100)
+        {
+            errors.Add("Daily cap must be between 1 and 100.");
+        }
+        if (candidate.MaxForwardsPerDay < candidate.MaxForwardsPerHour)
+        {
+            errors.Add("The daily forwarding cap cannot be lower than the hourly cap.");
+        }
+        return errors;
+    }
+
+    private void AddSourceButton_Click(object sender, RoutedEventArgs e)
+    {
+        var source = SubredditNames.Normalize(AddSourceTextBox.Text);
+        if (!SubredditNames.IsValid(source))
+        {
+            MessageBox.Show("Enter a valid subreddit name, such as cats or r/cats.", "Add source", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        if (string.Equals(
+                source,
+                SubredditNames.Normalize(DestinationTextBox.Text),
+                StringComparison.OrdinalIgnoreCase))
+        {
+            MessageBox.Show("The destination cannot also be a source.", "Add source", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        if (SourceCommunities.Any(value => string.Equals(value, source, StringComparison.OrdinalIgnoreCase)))
+        {
+            MessageBox.Show($"r/{source} is already selected.", "Add source", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        if (SourceCommunities.Count >= AppConfig.MaximumPocSources)
+        {
+            MessageBox.Show($"This POC is limited to {AppConfig.MaximumPocSources} sources.", "Add source", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+        SourceCommunities.Add(source);
+        AddSourceTextBox.Clear();
+        MarkSourcesDirty();
+    }
+
+    private void RemoveSourceButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: string source })
+        {
+            return;
+        }
+        if (SourceCommunities.Count == 1)
+        {
+            MessageBox.Show("Keep at least one source community.", "Remove source", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        SourceCommunities.Remove(source);
+        MarkSourcesDirty();
+    }
+
+    private void MarkSourcesDirty()
+    {
+        _sourcesDirty = true;
+        SourceDraftStatusText.Text = "Unsaved source changes";
+        SourceDraftStatusText.Foreground = (Brush)FindResource("WarningBrush");
+        UpdateSourceSummary();
+    }
+
+    private void SaveSourcesButton_Click(object sender, RoutedEventArgs e)
+    {
+        var candidate = _config.Copy();
+        candidate.Sources = [.. SourceCommunities];
+        candidate.Normalize();
+        var errors = candidate.Validate(requireLiveFields: false);
+        if (errors.Count > 0)
+        {
+            ShowValidationErrors(errors);
+            return;
+        }
+        if (!ConfirmLiveConfigurationChange("source communities"))
+        {
+            return;
+        }
+        _configService.Save(candidate);
+        _config = candidate;
+        _sourcesDirty = false;
+        SourceDraftStatusText.Text = "Sources saved locally • hosted connection pending";
+        SourceDraftStatusText.Foreground = (Brush)FindResource("SuccessBrush");
+        UpdateSourceSummary();
+        UpdateModeSummary();
+        AddActivity(new RelayEvent(
+            DateTimeOffset.Now,
+            RelayEventLevel.Success,
+            "Source communities saved locally. No Reddit request was made."));
+    }
+
+    private void UpdateSourceSummary()
+    {
+        var count = SourceCommunities.Count;
+        SourceCountText.Text = $"{count} selected";
+    }
+
+    private void ConnectionForm_Changed(object sender, RoutedEventArgs e) => MarkConnectionDirty();
+
+    private void ConnectionText_Changed(object sender, TextChangedEventArgs e) => MarkConnectionDirty();
+
+    private void MarkConnectionDirty()
+    {
+        if (!_formReady)
+        {
+            return;
+        }
+        _connectionDirty = !ConnectionFormMatchesConfig();
+        if (_connectionDirty)
+        {
+            _verifiedConnectionFingerprint = null;
+        }
+        UpdateConnectionDraftStatus();
+        UpdateConnectionGuide();
+    }
+
+    private bool ConnectionFormMatchesConfig() =>
+        string.Equals(
+            (ClientIdTextBox.Text ?? string.Empty).Trim(),
+            _config.ClientId,
+            StringComparison.Ordinal) &&
+        string.Equals(
+            SubredditNames.NormalizeUsername(ContactUsernameTextBox.Text),
+            _config.ContactUsername,
+            StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(
+            SubredditNames.Normalize(DestinationTextBox.Text),
+            _config.DestinationSubreddit,
+            StringComparison.OrdinalIgnoreCase) &&
+        DemoModeCheckBox.IsChecked == _config.DemoMode &&
+        DryRunCheckBox.IsChecked == _config.DryRun &&
+        ApiApprovalCheckBox.IsChecked == _config.ApiApprovalConfirmed &&
+        PrivateDestinationCheckBox.IsChecked == _config.PrivateDestinationConfirmed &&
+        ModeratorCheckBox.IsChecked == _config.ModeratorConfirmed;
+
+    private void UpdateConnectionDraftStatus()
+    {
+        ConnectionDraftStatusText.Text = _connectionDirty
+            ? "Unsaved connection changes"
+            : "All connection changes are saved";
+        ConnectionDraftStatusText.Foreground = (Brush)FindResource(
+            _connectionDirty ? "WarningBrush" : "MutedBrush");
+    }
+
+    private void UpdateConnectionGuide()
+    {
+        if (DestinationTextBox is null)
+        {
+            return;
+        }
+        var draft = _config.Copy();
+        draft.ClientId = ClientIdTextBox.Text;
+        draft.ContactUsername = ContactUsernameTextBox.Text;
+        draft.DestinationSubreddit = DestinationTextBox.Text;
+        draft.ApiApprovalConfirmed = ApiApprovalCheckBox.IsChecked == true;
+        draft.Normalize();
+        var testPassed = string.Equals(
+            _verifiedConnectionFingerprint,
+            CreateConnectionFingerprint(draft),
+            StringComparison.Ordinal);
+        var progress = ConnectionGuideEvaluator.Evaluate(
+            draft,
+            _secretStore.HasRefreshToken,
+            testPassed);
+        SetGuideStatus(GuideApprovalStatusText, progress.ApprovalReady);
+        SetGuideStatus(GuideDestinationStatusText, progress.DestinationReady);
+        SetGuideStatus(GuideOAuthStatusText, progress.OAuthDetailsReady);
+        SetGuideStatus(GuideAuthorizationStatusText, progress.AuthorizationReady);
+        SetGuideStatus(GuideConnectionStatusText, progress.ConnectionTestReady);
+    }
+
+    private void SetGuideStatus(TextBlock textBlock, bool complete)
+    {
+        textBlock.Text = complete ? "DONE" : "TO DO";
+        textBlock.Foreground = (Brush)FindResource(complete ? "SuccessBrush" : "WarningBrush");
+    }
+
+    private bool EnsureSavedConfiguration(bool confirmLive = true)
+    {
+        if (_rulesDirty || _sourcesDirty || _connectionDirty)
+        {
+            var page = _rulesDirty ? "Rules" : _sourcesDirty ? "Sources" : "Connection";
+            NavigateTo(_rulesDirty ? 2 : _sourcesDirty ? 1 : 4);
+            MessageBox.Show(
+                $"Save the changes on {page} before running the relay.",
+                "Unsaved changes",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return false;
+        }
+
+        var errors = _config.Validate(requireLiveFields: !_config.DemoMode);
+        if (errors.Count > 0)
+        {
+            ShowValidationErrors(errors);
+            return false;
+        }
+        if (confirmLive && !_config.DemoMode && !_config.DryRun)
+        {
+            return MessageBox.Show(
+                $"Continue with live native crossposts to r/{_config.DestinationSubreddit} using the last saved rules?",
+                "Confirm live relay",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning) == MessageBoxResult.Yes;
+        }
+        return true;
+    }
+
+    private bool ConfirmLiveConfigurationChange(string label)
+    {
+        if (_config.DemoMode || _config.DryRun)
+        {
+            return true;
+        }
+        return MessageBox.Show(
+            $"Save these {label} for the active live relay? They will affect the next polling cycle.",
+            "Confirm live configuration change",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning) == MessageBoxResult.Yes;
+    }
+
+    private static string CreateConnectionFingerprint(AppConfig config) => string.Join(
+        "|",
+        SubredditNames.Normalize(config.DestinationSubreddit).ToLowerInvariant(),
+        (config.ClientId ?? string.Empty).Trim(),
+        SubredditNames.NormalizeUsername(config.ContactUsername).ToLowerInvariant());
 
     private void SaveEnteredClientSecret()
     {
@@ -556,6 +988,16 @@ public partial class MainWindow : Window
             : _config.DryRun
                 ? $"Mode: approved API dry run • Sources: {sources} • Reddit writes: none"
                 : $"Mode: LIVE native crossposts • Sources: {sources} • Caps: {_config.MaxForwardsPerHour}/hour, {_config.MaxForwardsPerDay}/day";
+        var destination = SubredditNames.IsValid(_config.DestinationSubreddit)
+            ? $"r/{_config.DestinationSubreddit}"
+            : "Not selected";
+        TopDestinationText.Text = destination == "Not selected"
+            ? "Destination not selected"
+            : $"Destination: {destination}";
+        OverviewDestinationText.Text = destination;
+        DestinationSourceSummaryText.Text = destination;
+        OverviewSourceCountText.Text = $"{_config.Sources.Count} {(_config.Sources.Count == 1 ? "community" : "communities")}";
+        OverviewDailyCapText.Text = $"{_config.MaxForwardsPerDay} posts";
     }
 
     private void SetRunningState(bool isRunning)
@@ -566,11 +1008,15 @@ public partial class MainWindow : Window
             return;
         }
         StartButton.IsEnabled = !isRunning;
+        OverviewRelayStateText.Text = isRunning ? "Relay is running" : "Relay is stopped";
         StopButton.IsEnabled = isRunning;
+        GlobalStopButton.IsEnabled = isRunning;
         RunDemoButton.IsEnabled = !isRunning;
         RunOnceButton.IsEnabled = !isRunning;
         TestOneButton.IsEnabled = !isRunning;
         SaveButton.IsEnabled = !isRunning;
+        SaveRulesButton.IsEnabled = !isRunning;
+        SaveSourcesButton.IsEnabled = !isRunning;
         AuthorizeButton.IsEnabled = !isRunning;
         TestConnectionButton.IsEnabled = !isRunning;
     }
@@ -582,6 +1028,8 @@ public partial class MainWindow : Window
         TestOneButton.IsEnabled = enabled;
         StartButton.IsEnabled = enabled;
         SaveButton.IsEnabled = enabled;
+        SaveRulesButton.IsEnabled = enabled;
+        SaveSourcesButton.IsEnabled = enabled;
         AuthorizeButton.IsEnabled = enabled;
         TestConnectionButton.IsEnabled = enabled;
     }
@@ -594,8 +1042,7 @@ public partial class MainWindow : Window
             return;
         }
         StatusText.Text = status;
-        StatusText.Foreground = new SolidColorBrush(
-            (Color)ColorConverter.ConvertFromString(isError ? "#A43131" : "#275DAD"));
+        StatusText.Foreground = (Brush)FindResource(isError ? "DangerBrush" : "AccentBrush");
     }
 
     private static List<string> SplitValues(string value, bool allowComma)
@@ -640,8 +1087,9 @@ public partial class MainWindow : Window
         Process.Start(new ProcessStartInfo("explorer.exe", AppPaths.Root) { UseShellExecute = true });
     }
 
-    private void OpenSetupGuideButton_Click(object sender, RoutedEventArgs e) => MainTabs.SelectedIndex = 1;
-    private void BackToDashboardButton_Click(object sender, RoutedEventArgs e) => MainTabs.SelectedIndex = 0;
+    private void OpenSetupGuideButton_Click(object sender, RoutedEventArgs e) => NavigateTo(4);
+    private void BackToDashboardButton_Click(object sender, RoutedEventArgs e) => NavigateTo(0);
+    private void GoToConnectionButton_Click(object sender, RoutedEventArgs e) => NavigateTo(4);
     private void RequestApiAccessButton_Click(object sender, RoutedEventArgs e) =>
         OpenUrl("https://support.reddithelp.com/hc/en-us/requests/new?tf_42139884615700=api_request_type_developer_clone&ticket_form_id=14868593862164");
     private void OAuthAppsButton_Click(object sender, RoutedEventArgs e) => OpenUrl("https://www.reddit.com/prefs/apps");
@@ -662,10 +1110,10 @@ public partial class MainWindow : Window
 
     private void OpenDestinationButton_Click(object sender, RoutedEventArgs e)
     {
-        var destination = SubredditNames.Normalize(DestinationTextBox.Text);
+        var destination = SubredditNames.Normalize(_config.DestinationSubreddit);
         if (!SubredditNames.IsValid(destination))
         {
-            MessageBox.Show("Enter a destination community in Setup first.", "Destination", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show("Save a destination in the Connection guide first.", "Destination", MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
         OpenUrl($"https://www.reddit.com/r/{destination}/new");
@@ -689,6 +1137,21 @@ public partial class MainWindow : Window
         if (_closeAfterQuiescence)
         {
             return;
+        }
+
+        if (_rulesDirty || _sourcesDirty || _connectionDirty)
+        {
+            var response = MessageBox.Show(
+                "Close Community Relay and discard the unsaved changes?",
+                "Unsaved changes",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (response != MessageBoxResult.Yes)
+            {
+                e.Cancel = true;
+                NavigateTo(_rulesDirty ? 2 : _sourcesDirty ? 1 : 4);
+                return;
+            }
         }
 
         var activeTasks = new[] { _relayTask, _operationTask }
@@ -734,4 +1197,18 @@ public sealed class ActivityItem
     public string Message { get; }
     public string? SourceUrl { get; }
     public string? DestinationUrl { get; }
+}
+
+public sealed class RulePreviewItem
+{
+    public RulePreviewItem(string label, string outcome, string explanation)
+    {
+        Label = label;
+        Outcome = outcome;
+        Explanation = explanation;
+    }
+
+    public string Label { get; }
+    public string Outcome { get; }
+    public string Explanation { get; }
 }

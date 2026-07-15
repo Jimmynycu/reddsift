@@ -1,0 +1,544 @@
+openapi: 3.1.0
+info:
+  title: Community Relay Control Plane
+  version: 1.0.0
+  description: >-
+    Version 1 transport contract between the Community Relay frontend and a
+    preview or Devvit-backed control plane. Configuration writes use an expected
+    revision for optimistic concurrency; commandId is the stable idempotency key
+    for command retries. Smart judging is intentionally restricted to off.
+servers:
+  - url: http://localhost:3000
+paths:
+  /api/v1/health:
+    get:
+      operationId: getHealth
+      responses:
+        '200':
+          description: Contract and behavior versions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /api/v1/bootstrap:
+    get:
+      operationId: getBootstrap
+      responses:
+        '200':
+          description: Initial control-panel state.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessBase'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/BootstrapData' }
+  /api/v1/configuration:
+    get:
+      operationId: getConfiguration
+      responses:
+        '200':
+          description: Current configuration and optimistic-concurrency revision.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessBase'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/VersionedConfiguration' }
+    put:
+      operationId: saveConfiguration
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SaveConfigurationRequest' }
+      responses:
+        '200':
+          description: Atomically saved configuration with its new revision.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessBase'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/VersionedConfiguration' }
+        '409': { $ref: '#/components/responses/ApiFailure' }
+        '400': { $ref: '#/components/responses/ApiFailure' }
+  /api/v1/activity:
+    get:
+      operationId: listActivity
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+      responses:
+        '200':
+          description: Most recent activity without persisted post content.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessBase'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/ActivityEvent' }
+  /api/v1/attention:
+    get:
+      operationId: listAttention
+      responses:
+        '200':
+          description: Attempts requiring manual inspection. No retry endpoint exists.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessBase'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/AttentionRecord' }
+  /api/v1/communities/suggest:
+    get:
+      operationId: suggestCommunities
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 25, default: 8 }
+      responses:
+        '200':
+          description: Local-catalog or Reddit-backed suggestions, explicitly identified.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessBase'
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: '#/components/schemas/CommunitySuggestion' }
+  /api/v1/communities/resolve:
+    post:
+      operationId: resolveCommunity
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [input]
+              properties:
+                input: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Canonical parsed community name.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessBase'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ResolveCommunityResult' }
+        '400': { $ref: '#/components/responses/ApiFailure' }
+  /api/v1/rules/preview:
+    post:
+      operationId: previewRules
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RulePreviewRequest' }
+      responses:
+        '200':
+          description: Decisions from the same behavior version used by runtime forwarding.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessBase'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/RulePreviewResult' }
+        '400': { $ref: '#/components/responses/ApiFailure' }
+  /api/v1/commands:
+    post:
+      operationId: createCommand
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CommandRequest' }
+      responses:
+        '202':
+          description: Accepted or previously accepted idempotent command.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessBase'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/CommandRecord' }
+        '409': { $ref: '#/components/responses/ApiFailure' }
+        '400': { $ref: '#/components/responses/ApiFailure' }
+        '422': { $ref: '#/components/responses/ApiFailure' }
+  /api/v1/connection:
+    get:
+      operationId: getConnection
+      responses:
+        '200':
+          description: Backend-verified connection state.
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/SuccessBase'
+                  - type: object
+                    properties:
+                      data: { $ref: '#/components/schemas/ConnectionStatus' }
+components:
+  responses:
+    ApiFailure:
+      description: Versioned safe error envelope.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Failure' }
+  schemas:
+    SuccessBase:
+      type: object
+      required: [apiVersion, requestId, data]
+      properties:
+        apiVersion: { const: '1.0' }
+        requestId: { type: string }
+    Failure:
+      type: object
+      additionalProperties: false
+      required: [apiVersion, requestId, error]
+      properties:
+        apiVersion: { const: '1.0' }
+        requestId: { type: string }
+        error: { $ref: '#/components/schemas/ApiError' }
+    HealthResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          properties:
+            data:
+              type: object
+              additionalProperties: false
+              required: [status, backendMode, contractVersion, behaviorVersion]
+              properties:
+                status: { const: ok }
+                backendMode: { enum: [preview, devvit] }
+                contractVersion: { const: '1.0' }
+                behaviorVersion: { const: relay-rules-1 }
+    ApiError:
+      type: object
+      additionalProperties: false
+      required: [code, message, retryable]
+      properties:
+        code:
+          enum: [VALIDATION_FAILED, REVISION_CONFLICT, NOT_CONNECTED, FORBIDDEN, CAPABILITY_UNAVAILABLE, IDEMPOTENCY_CONFLICT, RELAY_BUSY, RATE_LIMITED, VERSION_UNSUPPORTED, BACKEND_UNAVAILABLE, NOT_FOUND, INTERNAL]
+        message: { type: string }
+        retryable: { type: boolean }
+        fieldErrors:
+          type: array
+          items: { $ref: '#/components/schemas/ApiFieldError' }
+        currentRevision: { type: string }
+        retryAfterSeconds: { type: integer, minimum: 0 }
+    ApiFieldError:
+      type: object
+      additionalProperties: false
+      required: [path, code, message]
+      properties:
+        path: { type: string }
+        code: { type: string }
+        message: { type: string }
+    SourceConfiguration:
+      type: object
+      additionalProperties: false
+      required: [subreddit, enabled]
+      properties:
+        subreddit: { type: string, pattern: '^[a-z0-9_]{3,21}$' }
+        enabled: { type: boolean }
+    RelayRules:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, postFormat, allowNsfw, skipPinned, skipSpoilers, maximumPostAgeHours, title, smartJudge]
+      properties:
+        schemaVersion: { const: 1 }
+        postFormat: { enum: [any, mediaOnly, skipImageOnly] }
+        allowNsfw: { type: boolean }
+        skipPinned: { type: boolean }
+        skipSpoilers: { type: boolean }
+        maximumPostAgeHours: { type: [integer, 'null'], minimum: 1, maximum: 48 }
+        title:
+          type: object
+          additionalProperties: false
+          required: [requiredAny, blockedAny]
+          properties:
+            requiredAny: { type: array, items: { type: string } }
+            blockedAny: { type: array, items: { type: string } }
+        smartJudge:
+          type: object
+          additionalProperties: false
+          required: [mode, description]
+          properties:
+            mode: { const: off }
+            description: { type: string, maxLength: 2000 }
+    RelayLimits:
+      type: object
+      additionalProperties: false
+      required: [maxPerHour, maxPerDay, pollIntervalSeconds, scanLimitPerSource]
+      properties:
+        maxPerHour: { type: integer, minimum: 1 }
+        maxPerDay: { type: integer, minimum: 1 }
+        pollIntervalSeconds: { type: integer, minimum: 1 }
+        scanLimitPerSource: { type: integer, minimum: 1 }
+    RelayConfiguration:
+      type: object
+      additionalProperties: false
+      required: [schemaVersion, destination, sources, rules, limits]
+      properties:
+        schemaVersion: { const: 1 }
+        destination: { type: [string, 'null'], pattern: '^[a-z0-9_]{3,21}$' }
+        sources:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/SourceConfiguration' }
+        rules: { $ref: '#/components/schemas/RelayRules' }
+        limits: { $ref: '#/components/schemas/RelayLimits' }
+    VersionedConfiguration:
+      type: object
+      additionalProperties: false
+      required: [revision, value]
+      properties:
+        revision: { type: string }
+        value: { $ref: '#/components/schemas/RelayConfiguration' }
+    SaveConfigurationRequest:
+      type: object
+      additionalProperties: false
+      required: [expectedRevision, value]
+      properties:
+        expectedRevision: { type: string }
+        value: { $ref: '#/components/schemas/RelayConfiguration' }
+    BackendCapabilities:
+      type: object
+      additionalProperties: false
+      required: [backendMode, contractVersion, behaviorVersion, connectionKind, liveWrites, sourceMode, supportedRules, supportedCommands, limits]
+      properties:
+        backendMode: { enum: [preview, devvit] }
+        contractVersion: { const: '1.0' }
+        behaviorVersion: { const: relay-rules-1 }
+        connectionKind: { enum: [none, devvitInstallation] }
+        liveWrites: { type: boolean }
+        sourceMode: { enum: [fixed, arbitrary] }
+        allowedSources: { type: array, items: { type: string } }
+        supportedRules:
+          type: array
+          items: { enum: [postFormat, allowNsfw, skipPinned, skipSpoilers, maximumPostAge, titleWords] }
+        supportedCommands:
+          type: array
+          items: { $ref: '#/components/schemas/CommandKind' }
+        limits:
+          type: object
+          additionalProperties: false
+          required: [maxSources, maxPerHour, maxPerDay, minimumPollIntervalSeconds, maximumPollIntervalSeconds, maximumScanLimit]
+          properties:
+            maxSources: { type: integer, minimum: 1 }
+            maxPerHour: { type: integer, minimum: 1 }
+            maxPerDay: { type: integer, minimum: 1 }
+            minimumPollIntervalSeconds: { type: integer, minimum: 1 }
+            maximumPollIntervalSeconds: { type: integer, minimum: 1 }
+            maximumScanLimit: { type: integer, minimum: 1 }
+    ConnectionStatus:
+      type: object
+      additionalProperties: false
+      required: [state, backendMode, authenticated, installationVerified, destination, message]
+      properties:
+        state: { enum: [preview, notConnected, connected, attention] }
+        backendMode: { enum: [preview, devvit] }
+        authenticated: { type: boolean }
+        installationVerified: { type: boolean }
+        destination: { type: [string, 'null'] }
+        message: { type: string }
+    SourceHealth:
+      type: object
+      additionalProperties: false
+      required: [subreddit, state]
+      properties:
+        subreddit: { type: string }
+        state: { enum: [active, baselining, delayed, unavailable, disabled, unknown] }
+        lastCheckedAt: { type: string, format: date-time }
+        message: { type: string }
+    RelayRunSummary:
+      type: object
+      additionalProperties: false
+      required: [runId, outcome, startedAt, completedAt, baselinedSources, counts, capped]
+      properties:
+        runId: { type: string }
+        outcome: { enum: [completed, skipped, completedWithAttention, failed] }
+        reasonCode: { type: string }
+        startedAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time }
+        baselinedSources: { type: array, items: { type: string } }
+        counts:
+          type: object
+          additionalProperties: false
+          required: [fetched, eligible, attempted, forwarded, rejected, duplicates, uncertain]
+          properties:
+            fetched: { type: integer, minimum: 0 }
+            eligible: { type: integer, minimum: 0 }
+            attempted: { type: integer, minimum: 0 }
+            forwarded: { type: integer, minimum: 0 }
+            rejected: { type: integer, minimum: 0 }
+            duplicates: { type: integer, minimum: 0 }
+            uncertain: { type: integer, minimum: 0 }
+        capped: { type: boolean }
+    RelayStatus:
+      type: object
+      additionalProperties: false
+      required: [sequence, observedAt, desiredState, effectiveState, sources]
+      properties:
+        sequence: { type: integer, minimum: 0 }
+        observedAt: { type: string, format: date-time }
+        desiredState: { enum: [stopped, running] }
+        effectiveState: { enum: [stopped, starting, running, stopping, degraded, blocked, unknown] }
+        reasonCode: { type: string }
+        lastRun: { $ref: '#/components/schemas/RelayRunSummary' }
+        sources: { type: array, items: { $ref: '#/components/schemas/SourceHealth' } }
+    ActivityOutcome:
+      enum: [forwarded, rejected, attention, system]
+    ActivityEvent:
+      type: object
+      additionalProperties: false
+      required: [id, occurredAt, outcome, code, message, simulated]
+      properties:
+        id: { type: string }
+        occurredAt: { type: string, format: date-time }
+        outcome: { $ref: '#/components/schemas/ActivityOutcome' }
+        code: { type: string }
+        message: { type: string }
+        source: { type: string }
+        sourcePostId: { type: string }
+        destinationPostId: { type: string }
+        simulated: { type: boolean }
+    AttentionRecord:
+      type: object
+      additionalProperties: false
+      required: [id, state, source, sourcePostId, destination, updatedAt]
+      properties:
+        id: { type: string }
+        state: { enum: [dispatching, uncertain, notDispatched, knownSuccessPersistenceError] }
+        source: { type: string }
+        sourcePostId: { type: string }
+        destination: { type: string }
+        updatedAt: { type: string, format: date-time }
+        detail: { type: string }
+    BootstrapData:
+      type: object
+      additionalProperties: false
+      required: [capabilities, connection, configuration, status, activity, attention]
+      properties:
+        capabilities: { $ref: '#/components/schemas/BackendCapabilities' }
+        connection: { $ref: '#/components/schemas/ConnectionStatus' }
+        configuration: { $ref: '#/components/schemas/VersionedConfiguration' }
+        status: { $ref: '#/components/schemas/RelayStatus' }
+        activity: { type: array, items: { $ref: '#/components/schemas/ActivityEvent' } }
+        attention: { type: array, items: { $ref: '#/components/schemas/AttentionRecord' } }
+    PreviewCandidate:
+      type: object
+      additionalProperties: false
+      required: [id, source, title, createdAt, postFormat, nsfw, pinned, spoiler, removedOrSpam, quarantined, crosspostable, duplicate]
+      properties:
+        id: { type: string, minLength: 1 }
+        source: { type: string }
+        title: { type: string, minLength: 1 }
+        createdAt: { type: string, format: date-time }
+        postFormat: { enum: [text, link, image, gallery, video, mixed] }
+        nsfw: { type: boolean }
+        pinned: { type: boolean }
+        spoiler: { type: boolean }
+        removedOrSpam: { type: boolean }
+        quarantined: { type: boolean }
+        crosspostable: { type: boolean }
+        duplicate: { type: boolean }
+    RuleDecision:
+      type: object
+      additionalProperties: false
+      required: [candidateId, outcome, reasonCode, explanation, matchedRules]
+      properties:
+        candidateId: { type: string }
+        outcome: { enum: [pass, review, reject] }
+        reasonCode: { enum: [PASS, DUPLICATE, REMOVED_OR_SPAM, QUARANTINED, NATIVE_CROSSPOST_DISABLED, PINNED, NSFW_DISABLED, SPOILER, TOO_OLD, POST_FORMAT, REQUIRED_TITLE_MISS, BLOCKED_TITLE_MATCH, INVALID_CANDIDATE] }
+        explanation: { type: string }
+        matchedRules: { type: array, items: { type: string } }
+    RulePreviewRequest:
+      type: object
+      additionalProperties: false
+      required: [rules, candidates]
+      properties:
+        rules: { $ref: '#/components/schemas/RelayRules' }
+        candidates: { type: array, maxItems: 50, items: { $ref: '#/components/schemas/PreviewCandidate' } }
+        now: { type: string, format: date-time }
+    RulePreviewResult:
+      type: object
+      additionalProperties: false
+      required: [behaviorVersion, decisions]
+      properties:
+        behaviorVersion: { const: relay-rules-1 }
+        decisions: { type: array, items: { $ref: '#/components/schemas/RuleDecision' } }
+    CommandKind:
+      enum: [start, stop, safeCheck, runOnce]
+    CommandRequest:
+      type: object
+      additionalProperties: false
+      required: [commandId, kind, expectedConfigurationRevision]
+      properties:
+        commandId: { type: string, minLength: 8, maxLength: 128, pattern: '^[A-Za-z0-9._:-]+$' }
+        kind: { $ref: '#/components/schemas/CommandKind' }
+        expectedConfigurationRevision: { type: string }
+    CommandRecord:
+      type: object
+      additionalProperties: false
+      required: [commandId, kind, state, submittedAt]
+      properties:
+        commandId: { type: string }
+        kind: { $ref: '#/components/schemas/CommandKind' }
+        state: { enum: [accepted, running, succeeded, succeededWithAttention, failed] }
+        submittedAt: { type: string, format: date-time }
+        completedAt: { type: string, format: date-time }
+        result: { $ref: '#/components/schemas/RelayRunSummary' }
+        error: { $ref: '#/components/schemas/ApiError' }
+    CommunitySuggestion:
+      type: object
+      additionalProperties: false
+      required: [subreddit, description, category, provider, verified]
+      properties:
+        subreddit: { type: string }
+        description: { type: string }
+        category: { type: string }
+        provider: { enum: [localCatalog, reddit] }
+        verified: { type: boolean }
+    ResolveCommunityResult:
+      type: object
+      additionalProperties: false
+      required: [input, subreddit, canonical, verified]
+      properties:
+        input: { type: string }
+        subreddit: { type: string }
+        canonical: { type: string, pattern: '^r/[a-z0-9_]{3,21}$' }
+        verified: { type: boolean }

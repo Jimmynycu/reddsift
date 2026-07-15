@@ -83,20 +83,25 @@ The registered callback must match exactly:
 http://127.0.0.1:53682/callback
 ```
 
-In the app's Setup tab:
+In the app's guided pages:
 
-1. Turn off Offline Demo mode but leave Dry run on.
-2. Enter the approved client ID, optional issued secret, and contact username.
-3. Enter the private/restricted destination and source names.
-4. Check the three truthful acknowledgements.
-5. Save, then click **Authorize**. The app opens Reddit in the system browser and
+1. Open **Connection**, turn off Offline Demo mode, and leave Dry run on.
+2. Follow the numbered guide to record approval, choose the private/restricted
+   destination, and enter the approved client ID and contact username.
+3. Open **Sources**, add the source communities, and click **Save sources**.
+4. Open **Rules**, choose the survival-rule switches and limits, then click
+   **Submit rules**. The optional AI-judge description is local planning text
+   only; it does not call or affect an LLM.
+5. Return to **Connection**, check the truthful acknowledgements, and save.
+6. Click **Authorize with Reddit**. The app opens Reddit in the system browser and
    listens only on loopback for five minutes.
-6. Click **Test connection**. Do not proceed unless username, moderator access,
+7. Click **Test connection**. Do not proceed unless username, moderator access,
    subscription, and destination type all pass.
-7. Click **Poll once** with Dry run on. This baselines existing IDs.
-8. Turn Dry run off and click **Test one crosspost**. Confirm the destination
+8. Return to **Overview** and click **Check now** with Dry run on. This baselines
+   existing IDs.
+9. Turn Dry run off and click **Send one test post**. Confirm the destination
    contains exactly one native repost with original attribution.
-9. Only then use continuous mode.
+10. Only then use continuous mode.
 
 The Windows client implements native crossposting through legacy
 `/api/submit` crosspost fields. Reddit's current public API reference does not

@@ -6,7 +6,33 @@
   },
   "server": {
     "dir": "dist/server",
-    "entry": "index.js"
+    "entry": "index.js",
+    "externalEndpoints": {
+      "control-snapshot": {
+        "endpoint": "/external/control/v1/snapshot",
+        "scopes": ["global"]
+      },
+      "control-configuration": {
+        "endpoint": "/external/control/v1/configuration",
+        "scopes": ["global"]
+      },
+      "control-rules-preview": {
+        "endpoint": "/external/control/v1/rules-preview",
+        "scopes": ["global"]
+      },
+      "control-commands": {
+        "endpoint": "/external/control/v1/commands",
+        "scopes": ["global"]
+      },
+      "control-activity": {
+        "endpoint": "/external/control/v1/activity",
+        "scopes": ["global"]
+      },
+      "control-attention": {
+        "endpoint": "/external/control/v1/attention",
+        "scopes": ["global"]
+      }
+    }
   },
   "permissions": {
     "reddit": true,

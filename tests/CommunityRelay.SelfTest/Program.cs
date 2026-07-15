@@ -10,6 +10,9 @@ internal static class Program
     private static readonly (string Name, Func<TestContext, Task> Run)[] Tests =
     [
         ("config normalization, validation, and persistence", TestConfigAsync),
+        ("survival rule drafts normalize, validate, and persist", TestSurvivalRuleConfigAsync),
+        ("survival preview is deterministic and ignores future AI text", TestSurvivalRuleEvaluatorAsync),
+        ("connection guide progresses and regresses safely", TestConnectionGuideAsync),
         ("first-run baseline prevents historical forwarding", TestFirstRunBaselineAsync),
         ("offline demo sequence remains a dry run", TestDemoDryRunAsync),
         ("duplicate discoveries are forwarded once", TestDedupeAsync),
@@ -204,6 +207,153 @@ internal static class Program
         Check.DoesNotContain("client-identity-value", liveNamespace);
         Check.DoesNotContain("relay_operator", liveNamespace);
         Check.DoesNotContain("my_animals", liveNamespace);
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSurvivalRuleConfigAsync(TestContext context)
+    {
+        var legacy = new AppConfig
+        {
+            IncludeKeywords = ["Animal"],
+            ExcludeKeywords = ["Advertisement"],
+            AllowNsfw = false,
+            SkipStickied = true
+        }.Normalize();
+        var migrated = PostSurvivalRules.FromConfig(legacy);
+        Check.True(migrated.IncludeKeywordsEnabled);
+        Check.True(migrated.ExcludeKeywordsEnabled);
+        Check.False(migrated.AllowNsfw);
+        Check.True(migrated.SkipStickied);
+        Check.Equal(PostSurvivalRules.CurrentVersion, legacy.RuleSettingsVersion);
+
+        var rules = new PostSurvivalRules
+        {
+            AllowNsfw = true,
+            SkipStickied = false,
+            SkipSpoilers = true,
+            IncludeKeywordsEnabled = true,
+            ExcludeKeywordsEnabled = true,
+            MaximumPostAgeEnabled = true,
+            MaximumPostAgeHours = 12,
+            IncludeKeywords = [" Rescue ", "rescue", "ANIMAL"],
+            ExcludeKeywords = [" Advertisement ", "SPAM"],
+            LlmJudgeDescription = "  Keep useful rescue stories.\r\nReject engagement bait.  "
+        }.Normalize();
+        Check.Equal(0, rules.Validate().Count);
+        Check.SequenceEqual(["rescue", "animal"], rules.IncludeKeywords);
+        Check.SequenceEqual(["advertisement", "spam"], rules.ExcludeKeywords);
+        Check.Equal(
+            "Keep useful rescue stories.\nReject engagement bait.",
+            rules.LlmJudgeDescription);
+
+        var config = new AppConfig { Sources = ["cats"] }.Normalize();
+        rules.ApplyTo(config);
+        var configPath = Path.Combine(context.Root, "survival-config.json");
+        var service = new ConfigService(configPath);
+        service.Save(config);
+        var reloaded = service.Load();
+        var reloadedRules = PostSurvivalRules.FromConfig(reloaded);
+        Check.True(reloadedRules.AllowNsfw);
+        Check.False(reloadedRules.SkipStickied);
+        Check.True(reloadedRules.SkipSpoilers);
+        Check.True(reloadedRules.MaximumPostAgeEnabled);
+        Check.Equal(12, reloadedRules.MaximumPostAgeHours);
+        Check.SequenceEqual(["rescue", "animal"], reloadedRules.IncludeKeywords);
+        Check.Equal(rules.LlmJudgeDescription, reloadedRules.LlmJudgeDescription);
+
+        var emptyEnabled = new PostSurvivalRules { IncludeKeywordsEnabled = true }.Normalize();
+        Check.Contains("at least one title word to keep", string.Join(" | ", emptyEnabled.Validate()));
+        var overlapping = new PostSurvivalRules
+        {
+            IncludeKeywordsEnabled = true,
+            ExcludeKeywordsEnabled = true,
+            IncludeKeywords = ["rescue"],
+            ExcludeKeywords = ["RESCUE"]
+        }.Normalize();
+        Check.Contains("both title lists", string.Join(" | ", overlapping.Validate()));
+        var invalidAge = new PostSurvivalRules
+        {
+            MaximumPostAgeEnabled = true,
+            MaximumPostAgeHours = 49
+        };
+        Check.Contains("between 1 and 48", string.Join(" | ", invalidAge.Validate()));
+
+        var copy = reloaded.Copy();
+        copy.IncludeKeywords.Add("copy-only");
+        Check.False(reloaded.IncludeKeywords.Contains("copy-only"));
+        return Task.CompletedTask;
+    }
+
+    private static Task TestSurvivalRuleEvaluatorAsync(TestContext context)
+    {
+        _ = context;
+        var now = new DateTimeOffset(2026, 7, 14, 8, 0, 0, TimeSpan.Zero);
+        var rules = new PostSurvivalRules
+        {
+            AllowNsfw = false,
+            SkipStickied = true,
+            SkipSpoilers = true,
+            IncludeKeywordsEnabled = true,
+            ExcludeKeywordsEnabled = true,
+            MaximumPostAgeEnabled = true,
+            MaximumPostAgeHours = 12,
+            IncludeKeywords = ["animal"],
+            ExcludeKeywords = ["advertisement"],
+            LlmJudgeDescription = "First planning note"
+        }.Normalize();
+
+        var passing = new RulePreviewCandidate(
+            "Passing",
+            "Friendly animal rescue update",
+            now.AddHours(-1));
+        var blocked = passing with { Title = "Animal advertisement" };
+        var old = passing with { CreatedAt = now.AddHours(-13) };
+        var spoiler = passing with { IsSpoiler = true };
+        var duplicate = passing with { IsDuplicate = true };
+        Check.True(PostSurvivalEvaluator.Evaluate(rules, passing, now).Survives);
+        Check.Equal("EXCLUDE_KEYWORD_MATCH", PostSurvivalEvaluator.Evaluate(rules, blocked, now).ReasonCode);
+        Check.Equal("TOO_OLD", PostSurvivalEvaluator.Evaluate(rules, old, now).ReasonCode);
+        Check.Equal("SPOILER", PostSurvivalEvaluator.Evaluate(rules, spoiler, now).ReasonCode);
+        Check.Equal("DUPLICATE", PostSurvivalEvaluator.Evaluate(rules, duplicate, now).ReasonCode);
+
+        var before = PostSurvivalEvaluator.Evaluate(rules, passing, now);
+        rules.LlmJudgeDescription = "Completely different future planning note";
+        var after = PostSurvivalEvaluator.Evaluate(rules, passing, now);
+        Check.Equal(before, after);
+        return Task.CompletedTask;
+    }
+
+    private static Task TestConnectionGuideAsync(TestContext context)
+    {
+        _ = context;
+        var config = new AppConfig { Sources = ["cats"] }.Normalize();
+        var empty = ConnectionGuideEvaluator.Evaluate(config, false, false);
+        Check.False(empty.ApprovalReady);
+        Check.False(empty.DestinationReady);
+        Check.False(empty.OAuthDetailsReady);
+        Check.False(empty.AuthorizationReady);
+        Check.False(empty.ConnectionTestReady);
+
+        config.ApiApprovalConfirmed = true;
+        config.DestinationSubreddit = "Testing_POC";
+        config.ClientId = "approved-client";
+        config.ContactUsername = "jimmy_test";
+        var configured = ConnectionGuideEvaluator.Evaluate(config, false, false);
+        Check.True(configured.ApprovalReady);
+        Check.True(configured.DestinationReady);
+        Check.True(configured.OAuthDetailsReady);
+        Check.False(configured.AuthorizationReady);
+
+        var authorized = ConnectionGuideEvaluator.Evaluate(config, true, false);
+        Check.True(authorized.AuthorizationReady);
+        Check.False(authorized.ConnectionTestReady);
+        var tested = ConnectionGuideEvaluator.Evaluate(config, true, true);
+        Check.True(tested.ConnectionTestReady);
+
+        config.DestinationSubreddit = "bad-name";
+        var regressed = ConnectionGuideEvaluator.Evaluate(config, true, true);
+        Check.False(regressed.DestinationReady);
+        Check.False(regressed.ConnectionTestReady);
         return Task.CompletedTask;
     }
 
