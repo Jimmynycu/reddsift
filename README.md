@@ -119,10 +119,15 @@ under this workspace. The POC installer is not Authenticode-signed.
 
 This POC proves two-source discovery, filtering, deduplication, and native
 crossposting. It does not claim that 2,000-source real-time fan-in is safe or
-feasible. At a 30-second per-source poll, 2,000 sources would require about
-4,000 listing reads per minute before writes, far beyond the normal free Data
-API allowance. That product needs Reddit's written approval, an approved event
-or sharded ingestion architecture, source-community/moderation processes,
-deletion propagation, and a hosted notification service.
+feasible. For external OAuth clients eligible for free Data API access, Reddit
+documents 100 QPM per OAuth client ID averaged over 10 minutes. Polling 2,000
+sources every 30 seconds would need about 4,000 listing reads per minute before
+writes. Reddit publishes no equivalent Devvit source-count maximum. See
+`docs/CAPACITY_AND_LATENCY.md` for the allowance, latency calculations, Devvit
+constraints, and current POC evidence. A product at that scale needs Reddit's
+written approval, an approved event or sharded ingestion architecture,
+source-community/moderation processes, deletion propagation, and a hosted
+notification service.
 
-See `docs/SETUP.md`, `docs/PRIVACY.md`, and `docs/ARCHITECTURE.md`.
+See `docs/SETUP.md`, `docs/PRIVACY.md`, `docs/ARCHITECTURE.md`, and
+`docs/CAPACITY_AND_LATENCY.md`.
